@@ -80,6 +80,7 @@ static void ui_render_task(void *pvParameter) {
     uint32_t last_reflow_run_id = 0;
     reflow_state_t last_reflow_state = REFLOW_STATE_IDLE;
     int last_reflow_temp_idx = -1;
+    uint16_t last_pid_target = 0xFFFF;
 
     while (1) {
         app_state_t st = {0};
@@ -235,6 +236,19 @@ static void ui_render_task(void *pvParameter) {
             else if (reflow.state == REFLOW_STATE_PAUSED) st_txt = "暂停";
             lv_label_set_text(ui_LabelReflowRunState, st_txt);
         }
+
+        // Preset temp page (M1/M2/M3)
+        if (st.temp.pid_target != last_pid_target) {
+            last_pid_target = st.temp.pid_target;
+            char buf_tg[16];
+            snprintf(buf_tg, sizeof(buf_tg), "%u℃", (unsigned)st.temp.pid_target);
+            lv_label_set_text(ui_LabelRealTemp3, buf_tg);
+            lv_label_set_text(ui_LabelSetTemp, buf_tg);
+            if (!lv_obj_has_state(ui_SliderSetTemp, LV_STATE_EDITED)) {
+                lv_slider_set_value(ui_SliderSetTemp, (int32_t)st.temp.pid_target, LV_ANIM_OFF);
+            }
+        }
+        app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.heating.on, st.temp.presets);
 
         bsp_display_unlock();
 

@@ -70,6 +70,9 @@ static void controller_handle_event(const app_event_t *event) {
         case APP_EVENT_SET_PID_TARGET:
             app_state_set_pid_target(event->value.u16);
             break;
+        case APP_EVENT_SET_TEMP_PRESET:
+            app_state_set_temp_preset(event->value.temp_preset.idx, event->value.temp_preset.temp_c);
+            break;
         case APP_EVENT_SET_PID_KP:
             app_state_set_pid_kp(event->value.f);
             app_state_update_pid();

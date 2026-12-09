@@ -10,6 +10,7 @@ typedef enum {
     APP_EVENT_FORCE_STOP_HEATING,
 
     APP_EVENT_SET_PID_TARGET,
+    APP_EVENT_SET_TEMP_PRESET,
     APP_EVENT_SET_PID_KP,
     APP_EVENT_SET_PID_KI,
     APP_EVENT_SET_PID_KD,
@@ -54,6 +55,10 @@ typedef struct {
         uint16_t u16;
         int16_t i16;
         float f;
+        struct {
+            uint8_t idx;
+            uint16_t temp_c;
+        } temp_preset;
         struct {
             uint8_t profile_id;  // 0..2
             uint8_t point_idx;   // 0..7

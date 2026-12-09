@@ -58,6 +58,9 @@ void app_state_init(void) {
     g_state.temp.pt1000 = -99.0f;
     g_state.temp.chip = -99.0f;
     g_state.temp.pid_target = 45;
+    g_state.temp.presets[0] = 100;
+    g_state.temp.presets[1] = 200;
+    g_state.temp.presets[2] = 250;
     g_state.temp.pid.kp = 20;
     g_state.temp.pid.ki = 0.16f;
     g_state.temp.pid.kd = 20;
@@ -127,6 +130,16 @@ void app_state_set_pid_target(uint16_t target_temp) {
     app_state_lock();
     bool changed = (g_state.temp.pid_target != target_temp);
     g_state.temp.pid_target = target_temp;
+    mark_nvs_dirty_if_changed(changed);
+    app_state_unlock();
+}
+
+void app_state_set_temp_preset(uint8_t idx, uint16_t target_temp) {
+    if (idx >= APP_TEMP_PRESET_COUNT) return;
+    if (target_temp > APP_TEMP_PRESET_MAX_C) target_temp = APP_TEMP_PRESET_MAX_C;
+    app_state_lock();
+    bool changed = (g_state.temp.presets[idx] != target_temp);
+    g_state.temp.presets[idx] = target_temp;
     mark_nvs_dirty_if_changed(changed);
     app_state_unlock();
 }
@@ -364,6 +377,25 @@ void app_state_load(void) {
             ESP_LOGW(TAG, "NVS_KEY_SOFT_START_TIME not found, using default value: %d", g_state.heating.soft_start_time_s);
         }
 
+        static const char *const k_preset_keys[APP_TEMP_PRESET_COUNT] = {
+            NVS_KEY_PRESET_TEMP_0,
+            NVS_KEY_PRESET_TEMP_1,
+            NVS_KEY_PRESET_TEMP_2,
+        };
+        for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+            if (nvs_get_u16(nvs_handle, k_preset_keys[i], &value_u16) == ESP_OK) {
+                if (value_u16 <= APP_TEMP_PRESET_MAX_C) {
+                    g_state.temp.presets[i] = value_u16;
+                } else {
+                    ESP_LOGW(TAG, "Invalid preset[%d] temp %u, using default %u",
+                             i, (unsigned)value_u16, (unsigned)g_state.temp.presets[i]);
+                }
+            } else {
+                ESP_LOGW(TAG, "%s not found, using default value: %u",
+                         k_preset_keys[i], (unsigned)g_state.temp.presets[i]);
+            }
+        }
+
     } else {
         ESP_LOGE(TAG, "Failed to open NVS for loading variables");
     }
@@ -398,6 +430,10 @@ void app_state_save(void) {
     uint8_t shunt_res = g_state.power.shunt_res;
     uint8_t min_voltage = g_state.power.min_voltage;
     uint8_t soft_start_time_s = g_state.heating.soft_start_time_s;
+    uint16_t temp_presets[APP_TEMP_PRESET_COUNT];
+    for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+        temp_presets[i] = g_state.temp.presets[i];
+    }
     app_state_unlock();
 
     nvs_handle_t nvs_handle;
@@ -422,6 +458,9 @@ void app_state_save(void) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SHUNT_RESISTANCE, shunt_res));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_MIN_VOLTAGE, min_voltage));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SOFT_START_TIME, soft_start_time_s));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_0, temp_presets[0]));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_1, temp_presets[1]));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_2, temp_presets[2]));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_commit(nvs_handle));
 
         ESP_LOGI("NVS", "NVS variables saved");

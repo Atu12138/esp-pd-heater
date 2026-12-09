@@ -22,6 +22,13 @@
 #define NVS_KEY_SHUNT_RESISTANCE "shuntR"         // INA226 采样电阻值(mΩ)
 #define NVS_KEY_MIN_VOLTAGE "minVolt"             // 最低加热电压(V)
 #define NVS_KEY_SOFT_START_TIME "rampS"           // 缓启动时间(s), 0=关闭
+#define NVS_KEY_PRESET_TEMP_0 "pPre0"             // 记忆温度槽 1
+#define NVS_KEY_PRESET_TEMP_1 "pPre1"             // 记忆温度槽 2
+#define NVS_KEY_PRESET_TEMP_2 "pPre2"             // 记忆温度槽 3
+
+#define APP_TEMP_PRESET_COUNT 3
+#define APP_TEMP_PRESET_MIN_C 0
+#define APP_TEMP_PRESET_MAX_C 300
 
 // 全局状态结构体
 typedef struct {
@@ -37,11 +44,12 @@ typedef struct {
     } heating;
 
     struct {
-        float pt1000;                      // PT1000 温度
-        float chip;                        // 芯片温度
-        uint16_t pid_target;               // PID 目标温度
-        pid_ctrl_parameter_t pid;          // PID 参数
-        pid_ctrl_block_handle_t pid_ctrl;  // PID 控制器句柄
+        float pt1000;                                // PT1000 温度
+        float chip;                                  // 芯片温度
+        uint16_t pid_target;                         // PID 目标温度
+        uint16_t presets[APP_TEMP_PRESET_COUNT];     // 记忆温度预设槽(℃)
+        pid_ctrl_parameter_t pid;                    // PID 参数
+        pid_ctrl_block_handle_t pid_ctrl;            // PID 控制器句柄
     } temp;
 
     struct {
@@ -95,6 +103,7 @@ void app_state_update_pid(void);      // 更新PID参数
 
 // 配置/参数设置（内部会标记需要保存到 NVS）
 void app_state_set_pid_target(uint16_t target_temp);
+void app_state_set_temp_preset(uint8_t idx, uint16_t target_temp);
 void app_state_set_pid_kp(float kp);
 void app_state_set_pid_ki(float ki);
 void app_state_set_pid_kd(float kd);

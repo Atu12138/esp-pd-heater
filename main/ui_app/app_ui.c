@@ -62,6 +62,16 @@ static reflow_edit_field_t s_reflow_edit_field = REFLOW_EDIT_FIELD_TEMP;
 static bool s_reflow_edit_ignore_click_once = false;
 static bool s_reflow_start_ignore_click_once = false;
 
+// 记忆温度预设页（M1 / M2 / M3）
+static lv_obj_t *s_preset_page = NULL;
+static lv_obj_t *s_preset_label_temp = NULL;
+static lv_obj_t *s_preset_label_status = NULL;
+static lv_obj_t *s_preset_btns[APP_TEMP_PRESET_COUNT] = {NULL};
+static lv_obj_t *s_preset_btn_val_labels[APP_TEMP_PRESET_COUNT] = {NULL};
+static int8_t s_preset_edit_idx = -1;
+static uint16_t s_preset_edit_temp = 100;
+static slider_scroll_state_t s_preset_scroll_state = {0};
+
 static void reflow_edit_update_hint(void);
 
 // 获取滚动步长的函数
@@ -739,6 +749,296 @@ static void button_reflow_start_event_cb(lv_event_t *e) {
     }
 }
 
+static void preset_update_button_visuals(uint16_t target_temp, bool heating_on, const uint16_t *presets) {
+    for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+        if (s_preset_btns[i] == NULL || s_preset_btn_val_labels[i] == NULL) continue;
+
+        const bool is_editing_this = (s_preset_edit_idx == i);
+        const uint16_t show_temp = is_editing_this ? s_preset_edit_temp : (presets ? presets[i] : 0);
+
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%u℃", (unsigned)show_temp);
+        lv_label_set_text(s_preset_btn_val_labels[i], buf);
+
+        if (is_editing_this) {
+            lv_obj_set_style_bg_color(s_preset_btns[i], lv_color_hex(0x4A3510), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_color(s_preset_btns[i], lv_color_hex(0xF5A623), LV_PART_MAIN | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_width(s_preset_btns[i], 2, LV_PART_MAIN | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_color(s_preset_btns[i], lv_color_hex(0xF5A623), LV_PART_MAIN | LV_STATE_EDITED);
+            lv_obj_set_style_border_width(s_preset_btns[i], 2, LV_PART_MAIN | LV_STATE_EDITED);
+        } else if (heating_on && presets != NULL && target_temp == presets[i]) {
+            lv_obj_set_style_bg_color(s_preset_btns[i], lv_color_hex(0x145A4F), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_color(s_preset_btns[i], lv_color_hex(0x1AD1B2), LV_PART_MAIN | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_width(s_preset_btns[i], 2, LV_PART_MAIN | LV_STATE_FOCUSED);
+        } else {
+            lv_obj_set_style_bg_color(s_preset_btns[i], lv_color_hex(0x252525), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_color(s_preset_btns[i], lv_color_hex(0x5299B3), LV_PART_MAIN | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_width(s_preset_btns[i], 2, LV_PART_MAIN | LV_STATE_FOCUSED);
+        }
+    }
+}
+
+static void preset_exit_edit_mode(void) {
+    s_preset_edit_idx = -1;
+    if (s_ui_group) lv_group_set_editing(s_ui_group, false);
+    lv_obj_add_flag(ui_Screen1, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void preset_apply_slot_and_heat(uint8_t idx) {
+    if (idx >= APP_TEMP_PRESET_COUNT) return;
+
+    app_state_t st = {0};
+    app_state_snapshot(&st);
+    const uint16_t target_temp = st.temp.presets[idx];
+
+    // 1. 切换恒温目标温度
+    app_event_t ev_temp = {.type = APP_EVENT_SET_PID_TARGET};
+    ev_temp.value.u16 = target_temp;
+    (void)app_events_post(&ev_temp, 0);
+
+    char buf_temp[16];
+    snprintf(buf_temp, sizeof(buf_temp), "%u℃", (unsigned)target_temp);
+    lv_label_set_text(ui_LabelSetTemp, buf_temp);
+    lv_label_set_text(ui_LabelRealTemp3, buf_temp);
+    lv_slider_set_value(ui_SliderSetTemp, (int32_t)target_temp, LV_ANIM_OFF);
+    temp_slider_state.last_value = (int16_t)target_temp;
+    temp_slider_state.is_init = true;
+
+    // 2. 欠压检查与自动开启加热
+    if (st.power.voltage < (float)st.power.min_voltage) {
+        app_event_t ev_heat = {.type = APP_EVENT_SET_HEATING};
+        ev_heat.value.b = false;
+        (void)app_events_post(&ev_heat, 0);
+
+        lv_obj_clear_state(ui_ButtonHeatingToggle, LV_STATE_CHECKED);
+        lv_obj_clear_state(ui_ContainerPageM2, LV_STATE_CHECKED);
+        lv_label_set_text(ui_LabelHeatingToggle, "START");
+        lv_obj_set_style_text_decor(ui_LabelHeatingToggle, LV_TEXT_DECOR_STRIKETHROUGH, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.2, 0.01, 2);
+        return;
+    }
+
+    app_event_t ev_heat = {.type = APP_EVENT_SET_HEATING};
+    ev_heat.value.b = true;
+    (void)app_events_post(&ev_heat, 0);
+
+    lv_obj_add_state(ui_ButtonHeatingToggle, LV_STATE_CHECKED);
+    lv_obj_add_state(ui_ContainerPageM2, LV_STATE_CHECKED);
+    lv_label_set_text(ui_LabelHeatingToggle, "STOP");
+    lv_obj_set_style_text_decor(ui_LabelHeatingToggle, LV_TEXT_DECOR_NONE, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.05, 0.01, 1);
+}
+
+static void preset_btn_event_cb(lv_event_t *e) {
+    const lv_event_code_t code = lv_event_get_code(e);
+    const uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+    if (idx >= APP_TEMP_PRESET_COUNT) return;
+
+    if (code == LV_EVENT_FOCUSED) {
+        if (s_preset_page) {
+            lv_obj_scroll_to_view(s_preset_page, LV_ANIM_ON);
+        }
+        return;
+    }
+
+    if (code == LV_EVENT_LONG_PRESSED) {
+        app_state_t st = {0};
+        app_state_snapshot(&st);
+
+        if (s_preset_edit_idx < 0) {
+            // 长按进入当前槽位自定义编辑模式
+            s_preset_edit_idx = (int8_t)idx;
+            s_preset_edit_temp = st.temp.presets[idx];
+            s_preset_scroll_state.last_tick = lv_tick_get();
+            if (s_ui_group) lv_group_set_editing(s_ui_group, true);
+            lv_obj_clear_flag(ui_Screen1, LV_OBJ_FLAG_SCROLLABLE);
+
+            char st_buf[16];
+            snprintf(st_buf, sizeof(st_buf), "EDIT M%u", (unsigned)(idx + 1));
+            lv_label_set_text(s_preset_label_status, st_buf);
+            lv_obj_set_style_text_color(s_preset_label_status, lv_color_hex(0xF5A623), LV_PART_MAIN | LV_STATE_DEFAULT);
+            preset_update_button_visuals(st.temp.pid_target, st.heating.on, st.temp.presets);
+            beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.05, 0.01, 1);
+        } else {
+            // 编辑中再次长按：取消本次修改并退出编辑
+            preset_exit_edit_mode();
+            preset_update_button_visuals(st.temp.pid_target, st.heating.on, st.temp.presets);
+            beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.05, 0.02, 2);
+        }
+        return;
+    }
+
+    if (code == LV_EVENT_SHORT_CLICKED) {
+        if (s_preset_edit_idx == (int8_t)idx) {
+            // 编辑态短按：保存预设温度到 NVS 并退出编辑
+            app_state_t st = {0};
+            app_state_snapshot(&st);
+
+            app_event_t ev = {.type = APP_EVENT_SET_TEMP_PRESET};
+            ev.value.temp_preset.idx = idx;
+            ev.value.temp_preset.temp_c = s_preset_edit_temp;
+            (void)app_events_post(&ev, 0);
+
+            uint16_t updated_presets[APP_TEMP_PRESET_COUNT];
+            for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+                updated_presets[i] = st.temp.presets[i];
+            }
+            updated_presets[idx] = s_preset_edit_temp;
+
+            preset_exit_edit_mode();
+            preset_update_button_visuals(st.temp.pid_target, st.heating.on, updated_presets);
+            beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.05, 0.01, 1);
+            return;
+        }
+
+        if (s_preset_edit_idx < 0) {
+            // 正常态短按：一键切换恒温目标温度并自动开启加热
+            preset_apply_slot_and_heat(idx);
+        }
+        return;
+    }
+
+    if (code == LV_EVENT_KEY) {
+        if (s_preset_edit_idx != (int8_t)idx) return;
+
+        const uint32_t key = lv_event_get_key(e);
+        const int dir = (key == LV_KEY_RIGHT) ? 1 : ((key == LV_KEY_LEFT) ? -1 : 0);
+        if (dir == 0) return;
+
+        const int step = slider_scroll_speed_get_step(&s_preset_scroll_state);
+        int next_temp = (int)s_preset_edit_temp + dir * step;
+        if (next_temp < APP_TEMP_PRESET_MIN_C) next_temp = APP_TEMP_PRESET_MIN_C;
+        if (next_temp > APP_TEMP_PRESET_MAX_C) next_temp = APP_TEMP_PRESET_MAX_C;
+        s_preset_edit_temp = (uint16_t)next_temp;
+
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%u℃", (unsigned)s_preset_edit_temp);
+        lv_label_set_text(s_preset_btn_val_labels[idx], buf);
+        return;
+    }
+}
+
+static void preset_page_create(lv_group_t *g) {
+    s_preset_page = lv_obj_create(ui_Screen1);
+    lv_obj_remove_style_all(s_preset_page);
+    lv_obj_set_width(s_preset_page, 160);
+    lv_obj_set_height(s_preset_page, 80);
+    lv_obj_set_flex_flow(s_preset_page, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_preset_page, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(s_preset_page, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK | LV_OBJ_FLAG_CLICK_FOCUSABLE |
+                                         LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_ELASTIC |
+                                         LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_set_scrollbar_mode(s_preset_page, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(s_preset_page, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(s_preset_page, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_left(s_preset_page, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_right(s_preset_page, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_top(s_preset_page, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_bottom(s_preset_page, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    // 紧挨默认主界面（Page -2）右侧
+    lv_obj_move_to_index(s_preset_page, lv_obj_get_index(ui_ContainerPageM2) + 1);
+
+    // 顶部状态栏：当前/目标温度 + 运行/编辑状态
+    lv_obj_t *top_bar = lv_obj_create(s_preset_page);
+    lv_obj_remove_style_all(top_bar);
+    lv_obj_set_width(top_bar, lv_pct(100));
+    lv_obj_set_height(top_bar, 20);
+    lv_obj_set_flex_flow(top_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top_bar, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(top_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_left(top_bar, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_right(top_bar, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    s_preset_label_temp = lv_label_create(top_bar);
+    lv_label_set_text(s_preset_label_temp, "---/45℃");
+    lv_obj_set_style_text_font(s_preset_label_temp, &ui_font_SmileySans15, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(s_preset_label_temp, lv_color_hex(0xDDDDDD), LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    s_preset_label_status = lv_label_create(top_bar);
+    lv_label_set_text(s_preset_label_status, "空闲");
+    lv_obj_set_style_text_font(s_preset_label_status, &ui_font_SmileySans15, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(s_preset_label_status, lv_color_hex(0x999999), LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    // 底部 3 个记忆温度槽按钮
+    lv_obj_t *btn_row = lv_obj_create(s_preset_page);
+    lv_obj_remove_style_all(btn_row);
+    lv_obj_set_width(btn_row, lv_pct(100));
+    lv_obj_set_height(btn_row, 50);
+    lv_obj_set_flex_flow(btn_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(btn_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(btn_row, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    static const char *const k_slot_names[APP_TEMP_PRESET_COUNT] = {"M1", "M2", "M3"};
+    for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+        lv_obj_t *btn = lv_btn_create(btn_row);
+        s_preset_btns[i] = btn;
+        lv_obj_set_width(btn, 49);
+        lv_obj_set_height(btn, 48);
+        lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+        lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(btn, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0x252525), LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_opa(btn, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_width(btn, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_color(btn, lv_color_hex(0x3A3A3A), LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_opa(btn, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(btn, lv_color_hex(0x5299B3), LV_PART_MAIN | LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_width(btn, 0, LV_PART_MAIN | LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_pad(btn, 0, LV_PART_MAIN | LV_STATE_FOCUSED);
+        lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_pad_row(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        lv_obj_t *lbl_name = lv_label_create(btn);
+        lv_label_set_text(lbl_name, k_slot_names[i]);
+        lv_obj_set_style_text_font(lbl_name, &ui_font_NovaMono13, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_text_color(lbl_name, lv_color_hex(0x88C0D0), LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        lv_obj_t *lbl_val = lv_label_create(btn);
+        s_preset_btn_val_labels[i] = lbl_val;
+        lv_label_set_text(lbl_val, "100℃");
+        lv_obj_set_style_text_font(lbl_val, &ui_font_NovaMono13, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_text_color(lbl_val, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        lv_group_add_obj(g, btn);
+        lv_obj_add_event_cb(btn, preset_btn_event_cb, LV_EVENT_FOCUSED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(btn, preset_btn_event_cb, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(btn, preset_btn_event_cb, LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(btn, preset_btn_event_cb, LV_EVENT_KEY, (void *)(uintptr_t)i);
+    }
+}
+
+void app_ui_preset_render(float real_temp, uint16_t target_temp, bool heating_on, const uint16_t *presets) {
+    if (s_preset_page == NULL) return;
+
+    char buf[24];
+    if (isfinite(real_temp)) {
+        snprintf(buf, sizeof(buf), "%d/%u℃", (int)lroundf(real_temp), (unsigned)target_temp);
+    } else {
+        snprintf(buf, sizeof(buf), "---/%u℃", (unsigned)target_temp);
+    }
+    lv_label_set_text(s_preset_label_temp, buf);
+
+    if (s_preset_edit_idx >= 0) {
+        snprintf(buf, sizeof(buf), "EDIT M%d", (int)s_preset_edit_idx + 1);
+        lv_label_set_text(s_preset_label_status, buf);
+        lv_obj_set_style_text_color(s_preset_label_status, lv_color_hex(0xF5A623), LV_PART_MAIN | LV_STATE_DEFAULT);
+    } else if (heating_on) {
+        lv_label_set_text(s_preset_label_status, "加热");
+        lv_obj_set_style_text_color(s_preset_label_status, lv_color_hex(0x1AD1B2), LV_PART_MAIN | LV_STATE_DEFAULT);
+    } else {
+        lv_label_set_text(s_preset_label_status, "空闲");
+        lv_obj_set_style_text_color(s_preset_label_status, lv_color_hex(0x999999), LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
+
+    preset_update_button_visuals(target_temp, heating_on, presets);
+}
+
 void app_lvgl_display(void) {
     bsp_display_lock(0);
 
@@ -806,6 +1106,8 @@ void app_lvgl_display(void) {
     // Page -2
     lv_group_add_obj(g, ui_ContainerPageM2);
     lv_obj_add_event_cb(ui_ContainerPageM2, button_heating_toggle_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    // Page Preset (M1 / M2 / M3)
+    preset_page_create(g);
     lv_obj_scroll_to_view_recursive(ui_ContainerPageM2, LV_ANIM_OFF);
     lv_group_focus_obj(ui_ContainerPageM2);
     // Page 1
@@ -913,6 +1215,9 @@ void lvgl_widgets_values_init(void) {
     snprintf(buf, sizeof(buf), "%.2fR", (float)st.heating.pcb_r_at_20c / 100.0f);
     lv_label_set_text(ui_LabelSetRPcb, buf);
     lv_slider_set_value(ui_SliderSetRPcb, st.heating.pcb_r_at_20c, LV_ANIM_OFF);
+
+    // 初始化记忆温度槽显示
+    app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.heating.on, st.temp.presets);
 
     bsp_display_unlock();
 }
