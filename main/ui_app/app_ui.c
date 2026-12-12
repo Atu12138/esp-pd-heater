@@ -791,6 +791,22 @@ static void preset_apply_slot_and_heat(uint8_t idx) {
     app_state_snapshot(&st);
     const uint16_t target_temp = st.temp.presets[idx];
 
+    // 若当前正在以该槽位温度加热，再次短按直接停止加热
+    if (st.heating.on && st.temp.pid_target == target_temp) {
+        app_event_t ev_heat = {.type = APP_EVENT_SET_HEATING};
+        ev_heat.value.b = false;
+        (void)app_events_post(&ev_heat, 0);
+
+        lv_obj_clear_state(ui_ButtonHeatingToggle, LV_STATE_CHECKED);
+        lv_obj_clear_state(ui_ContainerPageM2, LV_STATE_CHECKED);
+        lv_label_set_text(ui_LabelHeatingToggle, "START");
+        lv_obj_set_style_text_decor(ui_LabelHeatingToggle, LV_TEXT_DECOR_NONE, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        preset_update_button_visuals(target_temp, false, st.temp.presets);
+        beep(st.config.buzzer_note, calculate_buzzer_volume(st.config.buzzer_volume), 0.05, 0.01, 1);
+        return;
+    }
+
     // 1. 切换恒温目标温度
     app_event_t ev_temp = {.type = APP_EVENT_SET_PID_TARGET};
     ev_temp.value.u16 = target_temp;

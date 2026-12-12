@@ -29,10 +29,10 @@ bool app_screen_is_asleep(void) {
 // - While awake: any knob/button activity resets standby timer.
 bool bsp_encoder_input_hook(bool is_btn, bool pressed) {
     if (s_screen_asleep) {
-        if (is_btn && pressed) {
+        if (!is_btn || pressed) {
             app_screen_wake();
         }
-        return true;  // swallow event while asleep
+        return true;  // swallow wake event while asleep
     }
     s_last_activity_us = esp_timer_get_time();
     return false;

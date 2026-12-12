@@ -358,7 +358,7 @@ static const char INDEX_HTML[] =
     "<div class='grid'><div class='stat'>电压<b id='v'>--</b></div><div class='stat'>电流<b id='c'>--</b></div><div class='stat'>功率<b id='p'>--</b></div></div>"
     "<div class='row'><button class='btn-on' style='flex:1' onclick='setHeat(1)'>开启加热</button>"
     "<button class='btn-off' style='flex:1' onclick='setHeat(0)'>停止加热</button></div></div>"
-    "<div class='card'><h2>记忆温度槽（点击切换并加热）</h2><div class='grid'>"
+    "<div class='card'><h2>记忆温度槽（点击启停 / 切换）</h2><div class='grid'>"
     "<button id='m0' class='btn-m' onclick='applyM(0)'>M1<br>--℃</button>"
     "<button id='m1' class='btn-m' onclick='applyM(1)'>M2<br>--℃</button>"
     "<button id='m2' class='btn-m' onclick='applyM(2)'>M3<br>--℃</button></div>"
@@ -620,6 +620,13 @@ static esp_err_t preset_apply_post_handler(httpd_req_t *req) {
 
     app_state_t st = {0};
     app_state_snapshot(&st);
+
+    if (st.heating.on && st.temp.pid_target == st.temp.presets[idx]) {
+        app_event_t ev_h = {.type = APP_EVENT_SET_HEATING};
+        ev_h.value.b = false;
+        (void)app_events_post(&ev_h, 0);
+        return httpd_resp_sendstr(req, "OK");
+    }
 
     app_event_t ev_t = {.type = APP_EVENT_SET_PID_TARGET};
     ev_t.value.u16 = st.temp.presets[idx];
