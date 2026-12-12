@@ -10,6 +10,7 @@
 #include "app_buzzer.h"
 #include "app_events.h"
 #include "app_state.h"
+#include "app_usb_pd.h"
 #include "beep.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -360,6 +361,8 @@ static const char INDEX_HTML[] =
     "<input id='i2' type='number' min='0' max='300' placeholder='M3'>"
     "<button onclick='saveM()'>保存</button></div></div>"
     "<div class='card'><h2>常用参数与定时关停</h2>"
+    "<div class='row' style='margin-top:0;justify-content:space-between'><span id='pd_info' style='font-size:13px;color:#88c0d0'>PD 报文: 识别中...</span>"
+    "<button id='btn_apd' class='btn-lk' onclick='toggleAutoPd()'>自动设功率: --</button></div>"
     "<div class='row'><label>目标温度</label><input id='cfg_t' type='number' min='0' max='300'><label>最大功率W</label><input id='cfg_p' type='number' min='5' max='200'></div>"
     "<div class='row'><label>采样电阻mR</label><input id='cfg_r' type='number' min='1' max='20'><label>定时关停(分)</label><input id='cfg_tm' type='number' min='0' max='180' placeholder='0=关闭'></div>"
     "<div class='row'><span style='font-size:12px;color:#888;flex:1'>定时设为 0 表示不限时，设置后默认生效，到时自动停止并响 5 声</span><button onclick='saveCfg()'>保存参数</button></div>"
@@ -373,7 +376,7 @@ static const char INDEX_HTML[] =
     "<div class='card'><h2>无线 OTA 升级</h2>"
     "<div class='row'><input id='ota_f' type='file' accept='.bin'><button onclick='doOta()'>上传升级</button></div>"
     "<div id='ota_m' class='msg'></div></div>"
-    "<script>let init=false,pinBuf='',curPin=sessionStorage.getItem('esp_pin')||'',lockEn=true,unlocked=false;"
+    "<script>let init=false,pinBuf='',curPin=sessionStorage.getItem('esp_pin')||'',lockEn=true,unlocked=false,autoPd=true;"
     "function fmtT(s){let m=Math.floor(s/60),r=s%60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r;}"
     "function drawDots(){for(let i=0;i<4;i++)document.getElementById('d'+i).className='dot'+(i<pinBuf.length?' f':'');}"
     "function showLock(show){document.getElementById('lock_ov').style.display=show?'flex':'none';if(show){pinBuf='';drawDots();}}"
@@ -399,6 +402,10 @@ static const char INDEX_HTML[] =
     "document.getElementById('c').innerText=d.curr.toFixed(2)+'A';"
     "document.getElementById('p').innerText=d.power.toFixed(1)+'W';"
     "document.getElementById('wf').innerText=d.wifi+(d.ssid?' ('+d.ssid+')':'');"
+    "autoPd=!!d.auto_pd;"
+    "document.getElementById('pd_info').innerText=d.pd_w>=5?('PD 报文: '+d.pd_v+'V '+(d.pd_ma/1000).toFixed(2)+'A ('+d.pd_w+'W)'):'PD 报文: 未识别';"
+    "let ba=document.getElementById('btn_apd');ba.innerText='自动设功率: '+(autoPd?'开':'关');ba.style.background=autoPd?'#148f77':'#444';"
+    "if(autoPd&&document.activeElement!==document.getElementById('cfg_p'))document.getElementById('cfg_p').value=d.max_power;"
     "for(let i=0;i<3;i++){let b=document.getElementById('m'+i);b.innerHTML='M'+(i+1)+'<br>'+d.presets[i]+'℃';"
     "b.className='btn-m'+(d.heating&&d.target===d.presets[i]?' act':'');}"
     "if(!init){init=true;for(let i=0;i<3;i++)document.getElementById('i'+i).value=d.presets[i];"
@@ -409,6 +416,7 @@ static const char INDEX_HTML[] =
     "async function post(u){let r=await fetch(u,{method:'POST',headers:{'X-Pin':curPin}});let t=await r.text();"
     "if(r.status===401){lockNow();return false;}if(!r.ok){alert(t);return false;}refresh();return true;}"
     "function setHeat(v){post('/api/heat?on='+v);}"
+    "function toggleAutoPd(){post('/api/config?auto_pd='+(autoPd?0:1));}"
     "function applyM(i){post('/api/preset/apply?idx='+i);}"
     "async function saveM(){for(let i=0;i<3;i++){let v=document.getElementById('i'+i).value;if(v!=='')if(!await post('/api/preset/set?idx='+i+'&temp='+v))return;}alert('记忆槽已保存');}"
     "async function saveCfg(){let t=document.getElementById('cfg_t').value,p=document.getElementById('cfg_p').value,r=document.getElementById('cfg_r').value,tm=document.getElementById('cfg_tm').value;"
@@ -462,11 +470,17 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
         snprintf(temp_str, sizeof(temp_str), "null");
     }
 
-    char json[448];
+    uint8_t pd_v = 0;
+    uint16_t pd_ma = 0;
+    uint16_t pd_w = 0;
+    (void)app_pd_get_contract(&pd_v, &pd_ma, &pd_w);
+
+    char json[512];
     snprintf(json,
              sizeof(json),
              "{\"temp\":%s,\"target\":%u,\"heating\":%s,\"volt\":%.2f,\"curr\":%.2f,\"power\":%.1f,"
              "\"presets\":[%u,%u,%u],\"max_power\":%u,\"shunt_res\":%u,\"auto_off_min\":%u,\"remain_sec\":%u,"
+             "\"pd_v\":%u,\"pd_ma\":%u,\"pd_w\":%u,\"auto_pd\":%s,"
              "\"kp\":%.0f,\"ki\":%.3f,\"kd\":%.0f,\"lock_en\":%s,\"wifi\":\"%s\",\"ssid\":\"%s\"}",
              temp_str,
              (unsigned)st.temp.pid_target,
@@ -481,6 +495,10 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
              (unsigned)st.power.shunt_res,
              (unsigned)st.heating.auto_off_min,
              (unsigned)remain_sec,
+             (unsigned)pd_v,
+             (unsigned)pd_ma,
+             (unsigned)pd_w,
+             st.heating.auto_pd_power ? "true" : "false",
              (double)st.temp.pid.kp,
              (double)st.temp.pid.ki,
              (double)st.temp.pid.kd,
@@ -628,6 +646,15 @@ static esp_err_t config_post_handler(httpd_req_t *req) {
             app_event_t ev = {.type = APP_EVENT_SET_AUTO_OFF_MIN};
             ev.value.u16 = (uint16_t)v;
             (void)app_events_post(&ev, 0);
+        }
+    }
+    if (get_query_param(req, "auto_pd", val, sizeof(val))) {
+        bool en = (atoi(val) != 0);
+        app_event_t ev = {.type = APP_EVENT_SET_AUTO_PD_POWER};
+        ev.value.b = en;
+        (void)app_events_post(&ev, 0);
+        if (en) {
+            app_pd_reapply_auto_power();
         }
     }
     if (get_query_param(req, "kp", val, sizeof(val))) {

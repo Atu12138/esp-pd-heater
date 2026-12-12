@@ -43,3 +43,15 @@ esp_err_t ch32x035_pd_get_device_id(ch32x035_pd_handle_t handle, uint8_t* id) {
     ch32x035_pd_dev_t* dev = (ch32x035_pd_dev_t*)handle;
     return i2c_bus_read_byte(dev->i2c_dev, REG_WHO_AM_I, id);
 }
+
+esp_err_t ch32x035_pd_get_max_current_ma(ch32x035_pd_handle_t handle, uint16_t* current_ma) {
+    if (handle == NULL || current_ma == NULL) return ESP_ERR_INVALID_ARG;
+    ch32x035_pd_dev_t* dev = (ch32x035_pd_dev_t*)handle;
+    uint8_t lo = 0, hi = 0;
+    esp_err_t ret = i2c_bus_read_byte(dev->i2c_dev, REG_MAX_CURR_LO, &lo);
+    if (ret != ESP_OK) return ret;
+    ret = i2c_bus_read_byte(dev->i2c_dev, REG_MAX_CURR_HI, &hi);
+    if (ret != ESP_OK) return ret;
+    *current_ma = (uint16_t)lo | ((uint16_t)hi << 8);
+    return ESP_OK;
+}

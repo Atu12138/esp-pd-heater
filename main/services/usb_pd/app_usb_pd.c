@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "Adafruit_HUSB238.h"
+#include "app_events.h"
 #include "app_strbuf.h"
 #include "app_state.h"
 #include "wifi_web_service.h"
@@ -21,6 +22,10 @@ typedef struct {
     bool is_attached;          // 是否连接
     bool is_cc2;               // 是否CC2连接
     pd_voltage_t max_voltage;  // 最大支持电压
+    uint8_t detected_volt_v;   // 识别到的PD电压(V)
+    uint16_t detected_curr_ma; // 识别到的PD电流(mA)
+    uint16_t detected_power_w; // 识别到的PD功率(W)
+    uint16_t last_applied_w;   // 上次自动应用的功率(W)
     char info_text[512];       // 状态信息文本
     SemaphoreHandle_t info_text_mutex;
     void *chip_handle;  // 芯片句柄(husb238或ch32x035)
@@ -30,6 +35,61 @@ static pd_state_t pd_state = {0};
 
 // 电压值映射表
 static const uint8_t voltage_map[] = {5, 9, 12, 15, 18, 20};
+
+static uint8_t husb238_volt_to_v(HUSB238_VoltageSetting v) {
+    switch (v) {
+        case PD_5V: return 5;
+        case PD_9V: return 9;
+        case PD_12V: return 12;
+        case PD_15V: return 15;
+        case PD_18V: return 18;
+        case PD_20V: return 20;
+        default: return 0;
+    }
+}
+
+static uint16_t husb238_curr_to_ma(HUSB238_CurrentSetting c) {
+    static const uint16_t k_ma[16] = {
+        500, 700, 1000, 1250, 1500, 1750, 2000, 2250,
+        2500, 2750, 3000, 3250, 3500, 4000, 4500, 5000
+    };
+    return ((unsigned)c < 16U) ? k_ma[(unsigned)c] : 0;
+}
+
+static void pd_apply_detected_contract(uint8_t volt_v, uint16_t curr_ma, bool auto_pd_power) {
+    uint16_t power_w = 0;
+    if (volt_v >= 5 && curr_ma >= 500 && curr_ma <= 10000) {
+        uint32_t w = ((uint32_t)volt_v * (uint32_t)curr_ma) / 1000U;
+        if (w < 5U) w = 5U;
+        if (w > 200U) w = 200U;
+        power_w = (uint16_t)w;
+    } else {
+        volt_v = 0;
+        curr_ma = 0;
+    }
+
+    if (pd_state.info_text_mutex != NULL && xSemaphoreTake(pd_state.info_text_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        pd_state.detected_volt_v = volt_v;
+        pd_state.detected_curr_ma = curr_ma;
+        pd_state.detected_power_w = power_w;
+        xSemaphoreGive(pd_state.info_text_mutex);
+    } else {
+        pd_state.detected_volt_v = volt_v;
+        pd_state.detected_curr_ma = curr_ma;
+        pd_state.detected_power_w = power_w;
+    }
+
+    if (auto_pd_power && power_w >= 5 && power_w != pd_state.last_applied_w) {
+        pd_state.last_applied_w = power_w;
+        app_event_t ev = {.type = APP_EVENT_SET_SUPPLY_MAX_POWER};
+        ev.value.u8 = (uint8_t)power_w;
+        (void)app_events_post(&ev, 0);
+        ESP_LOGI(TAG, "Auto PD power applied: %uV %.2fA -> %uW",
+                 (unsigned)volt_v, (double)curr_ma / 1000.0, (unsigned)power_w);
+    } else if (power_w == 0) {
+        pd_state.last_applied_w = 0;
+    }
+}
 
 void app_pd_init(i2c_bus_handle_t i2c_bus) {
     if (pd_state.info_text_mutex == NULL) {
@@ -111,13 +171,19 @@ void app_pd_update(void) {
         if (pd_state.is_attached) {
             // 添加 PD SRC 信息
             app_strbuf_append(&sb, "-------- PD SRC: --------\n");
-            HUSB238_VoltageSetting src_voltage;
-            HUSB238_CurrentSetting src_current;
+            HUSB238_VoltageSetting src_voltage = UNATTACHED;
+            HUSB238_CurrentSetting src_current = CURRENT_0_5_A;
             husb238_get_pd_src_voltage(husb238, &src_voltage);
             husb238_get_pd_src_current(husb238, &src_current);
             app_strbuf_append(&sb, get_voltage_setting_string(src_voltage));
             app_strbuf_append(&sb, " - ");
             app_strbuf_append(&sb, get_current_setting_string(src_current));
+            uint8_t det_v = husb238_volt_to_v(src_voltage);
+            uint16_t det_ma = husb238_curr_to_ma(src_current);
+            pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
+            if (det_v >= 5 && det_ma >= 500) {
+                app_strbuf_appendf(&sb, " (%uW)", (unsigned)((uint32_t)det_v * det_ma / 1000U));
+            }
             app_strbuf_append(&sb, "\n");
 
             // 检测支持的电压
@@ -153,19 +219,35 @@ void app_pd_update(void) {
             HUSB238_ResponseCodes pd_response;
             husb238_get_pd_response(husb238, &pd_response);
             app_strbuf_append(&sb, get_pd_response_string(pd_response));
+        } else {
+            pd_apply_detected_contract(0, 0, st.heating.auto_pd_power);
         }
 
     } else {
-        // ch32x035_pd_handle_t ch32x035 = (ch32x035_pd_handle_t)pd_state.chip_handle;
-        app_strbuf_append(&sb, "PD CHIP: CH32X035");
+        ch32x035_pd_handle_t ch32x035 = (ch32x035_pd_handle_t)pd_state.chip_handle;
+        app_strbuf_append(&sb, "PD CHIP: CH32X035\n");
 
-        // // 获取设备 ID
-        // uint8_t device_id = 0;
-        // if (ch32x035_pd_get_device_id(ch32x035, &device_id) == ESP_OK) {
-        //     char id_str[32];
-        //     snprintf(id_str, sizeof(id_str), "CH32X035 ID: 0x%02X", device_id);
-        //     strcat(pd_state.info_text, id_str);
-        // }
+        uint8_t det_v = 0;
+        uint16_t det_ma = 0;
+        if (ch32x035 != NULL) {
+            uint8_t reg_v = 0;
+            if (ch32x035_pd_get_voltage(ch32x035, &reg_v) == ESP_OK && reg_v >= 5 && reg_v <= 48) {
+                det_v = reg_v;
+            } else if (st.power.voltage >= 4.5f && st.power.voltage <= 48.0f) {
+                det_v = (uint8_t)lroundf(st.power.voltage);
+            }
+            uint16_t reg_ma = 0;
+            if (ch32x035_pd_get_max_current_ma(ch32x035, &reg_ma) == ESP_OK && reg_ma >= 500 && reg_ma <= 10000) {
+                det_ma = reg_ma;
+            }
+        }
+        pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
+        if (det_v >= 5 && det_ma >= 500) {
+            app_strbuf_appendf(&sb, "PD SRC: %uV - %.2fA (%uW)\n",
+                               (unsigned)det_v,
+                               (double)det_ma / 1000.0,
+                               (unsigned)((uint32_t)det_v * det_ma / 1000U));
+        }
     }
 
     if (pd_state.info_text_mutex != NULL && xSemaphoreTake(pd_state.info_text_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -243,4 +325,37 @@ bool app_pd_get_info_text_copy(char *out, size_t out_len) {
     strncpy(out, pd_state.info_text, out_len - 1);
     out[out_len - 1] = '\0';
     return true;
+}
+
+bool app_pd_get_contract(uint8_t *volt_v, uint16_t *curr_ma, uint16_t *power_w) {
+    uint8_t v = 0;
+    uint16_t ma = 0;
+    uint16_t w = 0;
+    if (pd_state.info_text_mutex != NULL && xSemaphoreTake(pd_state.info_text_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        v = pd_state.detected_volt_v;
+        ma = pd_state.detected_curr_ma;
+        w = pd_state.detected_power_w;
+        xSemaphoreGive(pd_state.info_text_mutex);
+    } else {
+        v = pd_state.detected_volt_v;
+        ma = pd_state.detected_curr_ma;
+        w = pd_state.detected_power_w;
+    }
+    if (volt_v) *volt_v = v;
+    if (curr_ma) *curr_ma = ma;
+    if (power_w) *power_w = w;
+    return (w >= 5);
+}
+
+void app_pd_reapply_auto_power(void) {
+    pd_state.last_applied_w = 0;
+    uint8_t v = 0;
+    uint16_t ma = 0;
+    uint16_t w = 0;
+    if (app_pd_get_contract(&v, &ma, &w) && w >= 5) {
+        pd_state.last_applied_w = w;
+        app_event_t ev = {.type = APP_EVENT_SET_SUPPLY_MAX_POWER};
+        ev.value.u8 = (uint8_t)w;
+        (void)app_events_post(&ev, 0);
+    }
 }

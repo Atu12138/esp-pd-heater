@@ -138,6 +138,9 @@ static void controller_handle_event(const app_event_t *event) {
         case APP_EVENT_SET_AUTO_OFF_MIN:
             app_state_set_auto_off_min(event->value.u16);
             break;
+        case APP_EVENT_SET_AUTO_PD_POWER:
+            app_state_set_auto_pd_power(event->value.b);
+            break;
 
         case APP_EVENT_REFLOW_SET_PROFILE:
             reflow_service_set_profile(event->value.u8);

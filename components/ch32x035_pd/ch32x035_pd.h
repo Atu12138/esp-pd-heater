@@ -15,6 +15,8 @@ extern "C" {
 #define REG_DATA 0x00
 #define REG_PD_REQUEST 0x01
 #define REG_WHO_AM_I 0x0F
+#define REG_MAX_CURR_LO 0x10
+#define REG_MAX_CURR_HI 0x11
 #define DEVICE_ID 0x35
 
 typedef void* ch32x035_pd_handle_t;
@@ -57,6 +59,14 @@ esp_err_t ch32x035_pd_get_voltage(ch32x035_pd_handle_t handle, uint8_t* voltage)
  * @return ESP_OK 成功
  */
 esp_err_t ch32x035_pd_get_device_id(ch32x035_pd_handle_t handle, uint8_t* id);
+
+/**
+ * @brief 读取当前PD档位最大电流(mA)，寄存器0x10(低字节)/0x11(高字节)
+ * @param handle 设备句柄
+ * @param current_ma 电流值指针(mA)
+ * @return ESP_OK 成功
+ */
+esp_err_t ch32x035_pd_get_max_current_ma(ch32x035_pd_handle_t handle, uint16_t* current_ma);
 
 #ifdef __cplusplus
 }

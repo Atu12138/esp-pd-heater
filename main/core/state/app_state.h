@@ -26,6 +26,7 @@
 #define NVS_KEY_PRESET_TEMP_1 "pPre1"             // 记忆温度槽 2
 #define NVS_KEY_PRESET_TEMP_2 "pPre2"             // 记忆温度槽 3
 #define NVS_KEY_HEAT_TIMER_MIN "hTimerMin"        // 定时自动停止加热时间(分钟), 0=关闭
+#define NVS_KEY_AUTO_PD_POWER "autoPdPwr"         // 自动识别PD报文并设置最大功率(0=关,1=开)
 
 #define APP_TEMP_PRESET_COUNT 3
 #define APP_TEMP_PRESET_MIN_C 0
@@ -42,6 +43,7 @@ typedef struct {
         uint8_t supply_max_power;     // 电源最大功率限制
         uint8_t soft_start_time_s;    // 缓启动时间(s), 0=关闭
         uint16_t auto_off_min;        // 定时自动停止时间(分钟), 0=关闭
+        bool auto_pd_power;           // 是否根据PD报文自动设置最大功率
         uint32_t pwm_max_duty;        // pwm 最大占空比
         uint32_t pwm_current_duty;    // pwm 当前占空比
     } heating;
@@ -122,4 +124,5 @@ void app_state_set_shunt_res(uint8_t shunt_res_mohm);  // 1-20
 void app_state_set_min_voltage(uint8_t min_voltage_v); // 4-20
 void app_state_set_soft_start_time(uint8_t soft_start_time_s); // 0-10
 void app_state_set_auto_off_min(uint16_t minutes);             // 0-180, 0=关闭
+void app_state_set_auto_pd_power(bool enabled);
 void app_state_set_data_record_restart(bool restart);
