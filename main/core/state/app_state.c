@@ -53,6 +53,7 @@ void app_state_init(void) {
     g_state.heating.pcb_r_at_20c = 130;
     g_state.heating.supply_max_power = 5;
     g_state.heating.soft_start_time_s = 3;
+    g_state.heating.auto_off_min = 0;
 
     // 温度相关初始化
     g_state.temp.pt1000 = -99.0f;
@@ -263,6 +264,15 @@ void app_state_set_soft_start_time(uint8_t soft_start_time_s) {
     app_state_unlock();
 }
 
+void app_state_set_auto_off_min(uint16_t minutes) {
+    app_state_lock();
+    if (minutes > APP_AUTO_OFF_MAX_MIN) minutes = APP_AUTO_OFF_MAX_MIN;
+    bool changed = (g_state.heating.auto_off_min != minutes);
+    g_state.heating.auto_off_min = minutes;
+    mark_nvs_dirty_if_changed(changed);
+    app_state_unlock();
+}
+
 void app_state_set_data_record_restart(bool restart) {
     app_state_lock();
     g_state.system.data_record_restart = restart;
@@ -377,6 +387,14 @@ void app_state_load(void) {
             ESP_LOGW(TAG, "NVS_KEY_SOFT_START_TIME not found, using default value: %d", g_state.heating.soft_start_time_s);
         }
 
+        if (nvs_get_u16(nvs_handle, NVS_KEY_HEAT_TIMER_MIN, &value_u16) == ESP_OK) {
+            if (value_u16 <= APP_AUTO_OFF_MAX_MIN) {
+                g_state.heating.auto_off_min = value_u16;
+            }
+        } else {
+            ESP_LOGW(TAG, "NVS_KEY_HEAT_TIMER_MIN not found, using default value: %u", (unsigned)g_state.heating.auto_off_min);
+        }
+
         static const char *const k_preset_keys[APP_TEMP_PRESET_COUNT] = {
             NVS_KEY_PRESET_TEMP_0,
             NVS_KEY_PRESET_TEMP_1,
@@ -430,6 +448,7 @@ void app_state_save(void) {
     uint8_t shunt_res = g_state.power.shunt_res;
     uint8_t min_voltage = g_state.power.min_voltage;
     uint8_t soft_start_time_s = g_state.heating.soft_start_time_s;
+    uint16_t auto_off_min = g_state.heating.auto_off_min;
     uint16_t temp_presets[APP_TEMP_PRESET_COUNT];
     for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
         temp_presets[i] = g_state.temp.presets[i];
@@ -458,6 +477,7 @@ void app_state_save(void) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SHUNT_RESISTANCE, shunt_res));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_MIN_VOLTAGE, min_voltage));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SOFT_START_TIME, soft_start_time_s));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_HEAT_TIMER_MIN, auto_off_min));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_0, temp_presets[0]));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_1, temp_presets[1]));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_2, temp_presets[2]));

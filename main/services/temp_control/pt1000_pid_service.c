@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include "app_buzzer.h"
+#include "app_events.h"
 #include "app_power_limit.h"
 #include "app_pt1000.h"
 #include "app_state.h"
@@ -101,6 +102,7 @@ static void pt1000_pid_task(void *pvParameter) {
 
     app_state_t st = {0};
     bool last_heating_on = false;
+    bool timeout_posted = false;
     float last_max_output = -1.0f;
 
     bool temp_filter_inited = false;
@@ -152,7 +154,23 @@ static void pt1000_pid_task(void *pvParameter) {
             app_state_set_heating(false);
         }
         const bool reflow_running = (reflow_state == REFLOW_STATE_RUNNING);
-        const bool heating_on = st.heating.on && !reflow_stopped;
+        bool heating_on = st.heating.on && !reflow_stopped;
+
+        if (!heating_on) {
+            timeout_posted = false;
+        } else if (!reflow_running && st.heating.auto_off_min > 0 && st.heating.start_time > 0 && !timeout_posted) {
+            const uint32_t elapsed_ms = now_ms - st.heating.start_time;
+            const uint32_t limit_ms = (uint32_t)st.heating.auto_off_min * 60000U;
+            if (elapsed_ms >= limit_ms) {
+                timeout_posted = true;
+                heating_on = false;
+                app_event_t ev = {
+                    .type = APP_EVENT_FORCE_STOP_HEATING,
+                    .reason = APP_STOP_REASON_TIMEOUT,
+                };
+                (void)app_events_post(&ev, 0);
+            }
+        }
 
         const float pid_target_c = reflow_running ? reflow_tset_c : (float)st.temp.pid_target;
         pid_temperature_error = pid_target_c - pt1000_temp;

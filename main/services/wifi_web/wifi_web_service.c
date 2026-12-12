@@ -7,14 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "app_buzzer.h"
 #include "app_events.h"
 #include "app_state.h"
+#include "beep.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -26,16 +29,21 @@
 #define WIFI_NVS_NAMESPACE "wifi"
 #define WIFI_NVS_KEY_SSID "ssid"
 #define WIFI_NVS_KEY_PASS "pass"
+#define WIFI_NVS_KEY_PIN "pin"
+#define WIFI_NVS_KEY_LOCK_EN "lock_en"
 #define WIFI_AP_SSID "ESP-PD-Heater"
 #define WIFI_AP_PASS "12345678"
 #define WIFI_DEFAULT_SSID ""
 #define WIFI_DEFAULT_PASS ""
+#define WIFI_DEFAULT_PIN "1234"
 #define WIFI_STA_MAX_RETRY 8
 
 static SemaphoreHandle_t s_wifi_mutex = NULL;
 static char s_wifi_status[64] = "INIT";
 static char s_sta_ssid[33] = {0};
 static char s_sta_pass[65] = {0};
+static char s_lock_pin[5] = WIFI_DEFAULT_PIN;
+static bool s_lock_enabled = true;
 static int s_sta_retry = 0;
 static int s_last_disc_reason = 0;
 static bool s_ap_fallback_active = false;
@@ -52,6 +60,21 @@ void app_wifi_get_status_str(char *out, size_t out_size) {
     if (s_wifi_mutex) xSemaphoreTake(s_wifi_mutex, portMAX_DELAY);
     snprintf(out, out_size, "%s", s_wifi_status);
     if (s_wifi_mutex) xSemaphoreGive(s_wifi_mutex);
+}
+
+static bool is_valid_pin4(const char *pin) {
+    if (!pin || strlen(pin) != 4) return false;
+    for (int i = 0; i < 4; i++) {
+        if (pin[i] < '0' || pin[i] > '9') return false;
+    }
+    return true;
+}
+
+static void web_beep_start(void) {
+    app_state_t st = {0};
+    app_state_snapshot(&st);
+    uint8_t vol = st.config.buzzer_volume < 1 ? 1 : st.config.buzzer_volume;
+    beep(st.config.buzzer_note, calculate_buzzer_volume(vol), 0.08, 0.06, 2);
 }
 
 static void wifi_diag_scan_task(void *arg) {
@@ -97,6 +120,15 @@ static void wifi_load_creds(void) {
         if (nvs_get_str(nvs, WIFI_NVS_KEY_PASS, s_sta_pass, &len) != ESP_OK) {
             s_sta_pass[0] = '\0';
         }
+        char pin_buf[8] = {0};
+        len = sizeof(pin_buf);
+        if (nvs_get_str(nvs, WIFI_NVS_KEY_PIN, pin_buf, &len) == ESP_OK && is_valid_pin4(pin_buf)) {
+            memcpy(s_lock_pin, pin_buf, 5);
+        }
+        uint8_t lock_en = 1;
+        if (nvs_get_u8(nvs, WIFI_NVS_KEY_LOCK_EN, &lock_en) == ESP_OK) {
+            s_lock_enabled = (lock_en != 0);
+        }
         nvs_close(nvs);
     }
 
@@ -119,6 +151,31 @@ static esp_err_t wifi_save_creds(const char *ssid, const char *pass) {
         err = nvs_commit(nvs);
     }
     nvs_close(nvs);
+    return err;
+}
+
+static esp_err_t wifi_save_lock(bool enabled, const char *new_pin) {
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(WIFI_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+
+    err = nvs_set_u8(nvs, WIFI_NVS_KEY_LOCK_EN, enabled ? 1 : 0);
+    if (err == ESP_OK && new_pin && is_valid_pin4(new_pin)) {
+        err = nvs_set_str(nvs, WIFI_NVS_KEY_PIN, new_pin);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+
+    if (err == ESP_OK) {
+        if (s_wifi_mutex) xSemaphoreTake(s_wifi_mutex, portMAX_DELAY);
+        s_lock_enabled = enabled;
+        if (new_pin && is_valid_pin4(new_pin)) {
+            memcpy(s_lock_pin, new_pin, 5);
+        }
+        if (s_wifi_mutex) xSemaphoreGive(s_wifi_mutex);
+    }
     return err;
 }
 
@@ -226,28 +283,71 @@ static bool get_query_param(httpd_req_t *req, const char *key, char *out, size_t
     return true;
 }
 
+static bool check_pin_auth(httpd_req_t *req) {
+    bool enabled = true;
+    char cur_pin[5] = {0};
+    if (s_wifi_mutex) xSemaphoreTake(s_wifi_mutex, portMAX_DELAY);
+    enabled = s_lock_enabled;
+    memcpy(cur_pin, s_lock_pin, 5);
+    if (s_wifi_mutex) xSemaphoreGive(s_wifi_mutex);
+
+    if (!enabled) return true;
+
+    char supplied[16] = {0};
+    bool has_pin = (httpd_req_get_hdr_value_str(req, "X-Pin", supplied, sizeof(supplied)) == ESP_OK);
+    if (!has_pin) {
+        has_pin = get_query_param(req, "pin", supplied, sizeof(supplied));
+    }
+    if (has_pin && strcmp(supplied, cur_pin) == 0) {
+        return true;
+    }
+
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_sendstr(req, "页面已锁定，请先输入4位密码");
+    return false;
+}
+
 static const char INDEX_HTML[] =
     "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<title>ESP-PD-Heater</title><style>"
     "body{margin:0;padding:12px;background:#111;color:#eee;font-family:system-ui,sans-serif;max-width:520px;margin:auto}"
     ".card{background:#1c1c1c;border:1px solid #2e2e2e;border-radius:10px;padding:12px;margin-bottom:12px}"
-    "h2{margin:0 0 10px;font-size:16px;color:#88c0d0}"
-    ".big{font-size:36px;font-weight:700;display:flex;align-items:baseline;justify-content:space-between}"
-    ".badge{font-size:14px;padding:4px 10px;border-radius:99px;background:#333;color:#bbb}"
+    "h2{margin:0 0 10px;font-size:16px;color:#88c0d0;display:flex;justify-content:space-between;align-items:center}"
+    ".big{font-size:34px;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px}"
+    ".badge{font-size:13px;padding:4px 10px;border-radius:99px;background:#333;color:#bbb;white-space:nowrap}"
     ".badge.on{background:#145a4f;color:#1ad1b2}"
     ".grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}"
     ".stat{background:#252525;border-radius:8px;padding:8px;text-align:center;font-size:13px}"
     ".stat b{display:block;font-size:16px;margin-top:2px;color:#fff}"
-    "button{border:0;border-radius:8px;padding:10px;font-size:15px;font-weight:600;cursor:pointer;color:#fff;background:#2b5b6c}"
+    "button{border:0;border-radius:8px;padding:9px 12px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;background:#2b5b6c;white-space:nowrap;flex-shrink:0}"
     "button:active{opacity:.8}.btn-on{background:#148f77}.btn-off{background:#b03a2e}.btn-m{background:#252525;border:1px solid #444}"
-    ".btn-m.act{background:#145a4f;border-color:#1ad1b2}"
+    ".btn-m.act{background:#145a4f;border-color:#1ad1b2}.btn-lk{background:#333;padding:5px 10px;font-size:12px}"
     ".row{display:flex;gap:8px;align-items:center;margin-top:8px}"
-    "input{background:#252525;border:1px solid #444;color:#fff;border-radius:6px;padding:7px;width:100%;box-sizing:border-box}"
+    "input{background:#252525;border:1px solid #444;color:#fff;border-radius:6px;padding:7px;width:100%;min-width:0;box-sizing:border-box}"
     "label{font-size:13px;color:#aaa;white-space:nowrap}.msg{font-size:13px;color:#1ad1b2;margin-top:6px;min-height:18px}"
+    "#lock_ov{position:fixed;inset:0;background:rgba(10,12,14,.94);backdrop-filter:blur(8px);z-index:999;display:none;flex-direction:column;align-items:center;justify-content:center;padding:20px}"
+    ".lk-box{background:#1c1c1c;border:1px solid #333;border-radius:16px;padding:22px;width:100%;max-width:300px;text-align:center}"
+    ".dots{display:flex;justify-content:center;gap:14px;margin:16px 0}"
+    ".dot{width:16px;height:16px;border-radius:50%;border:2px solid #555;transition:.15s}"
+    ".dot.f{background:#1ad1b2;border-color:#1ad1b2}"
+    ".pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}"
+    ".pad button{padding:14px;font-size:20px;background:#2a2a2a;border-radius:10px}"
+    ".pad button.fn{font-size:14px;background:#333;color:#bbb}"
     "</style></head><body>"
-    "<div class='card'><div class='big'><span><span id='t'>--</span>℃ <small style='font-size:16px;color:#888'>/ <span id='tg'>--</span>℃</small></span>"
-    "<span id='st' class='badge'>空闲</span></div>"
+    "<div id='lock_ov'><div class='lk-box'><div style='font-size:18px;font-weight:700;color:#88c0d0'>🔒 页面已锁定</div>"
+    "<div style='font-size:12px;color:#888;margin-top:4px'>请输入 4 位数字密码（默认 1234）</div>"
+    "<div class='dots'><span class='dot' id='d0'></span><span class='dot' id='d1'></span><span class='dot' id='d2'></span><span class='dot' id='d3'></span></div>"
+    "<div id='lk_err' style='font-size:13px;color:#e74c3c;min-height:18px;margin-bottom:6px'></div>"
+    "<div class='pad'>"
+    "<button onclick='pk(1)'>1</button><button onclick='pk(2)'>2</button><button onclick='pk(3)'>3</button>"
+    "<button onclick='pk(4)'>4</button><button onclick='pk(5)'>5</button><button onclick='pk(6)'>6</button>"
+    "<button onclick='pk(7)'>7</button><button onclick='pk(8)'>8</button><button onclick='pk(9)'>9</button>"
+    "<button class='fn' onclick='pclr()'>清空</button><button onclick='pk(0)'>0</button><button class='fn' onclick='pdel()'>⌫</button>"
+    "</div></div></div>"
+    "<div class='card'><div class='big'><span><span id='t'>--</span>℃ <small style='font-size:15px;color:#888'>/ <span id='tg'>--</span>℃</small></span>"
+    "<span style='display:flex;align-items:center;gap:6px'><span id='st' class='badge'>空闲</span><button id='btn_lk' class='btn-lk' style='display:none' onclick='lockNow()'>🔒 锁定</button></span></div>"
     "<div class='grid'><div class='stat'>电压<b id='v'>--</b></div><div class='stat'>电流<b id='c'>--</b></div><div class='stat'>功率<b id='p'>--</b></div></div>"
     "<div class='row'><button class='btn-on' style='flex:1' onclick='setHeat(1)'>开启加热</button>"
     "<button class='btn-off' style='flex:1' onclick='setHeat(0)'>停止加热</button></div></div>"
@@ -259,21 +359,42 @@ static const char INDEX_HTML[] =
     "<input id='i1' type='number' min='0' max='300' placeholder='M2'>"
     "<input id='i2' type='number' min='0' max='300' placeholder='M3'>"
     "<button onclick='saveM()'>保存</button></div></div>"
-    "<div class='card'><h2>常用参数</h2>"
-    "<div class='row'><label>目标温度</label><input id='cfg_t' type='number' min='0' max='300'><label>最大功率W</label><input id='cfg_p' type='number' min='5' max='140'></div>"
-    "<div class='row'><label>采样电阻mR</label><input id='cfg_r' type='number' min='1' max='20'><button onclick='saveCfg()'>保存参数</button></div>"
+    "<div class='card'><h2>常用参数与定时关停</h2>"
+    "<div class='row'><label>目标温度</label><input id='cfg_t' type='number' min='0' max='300'><label>最大功率W</label><input id='cfg_p' type='number' min='5' max='200'></div>"
+    "<div class='row'><label>采样电阻mR</label><input id='cfg_r' type='number' min='1' max='20'><label>定时关停(分)</label><input id='cfg_tm' type='number' min='0' max='180' placeholder='0=关闭'></div>"
+    "<div class='row'><span style='font-size:12px;color:#888;flex:1'>定时设为 0 表示不限时，设置后默认生效，到时自动停止并响 5 声</span><button onclick='saveCfg()'>保存参数</button></div>"
     "<div class='row'><label>KP</label><input id='cfg_kp' type='number'><label>KI</label><input id='cfg_ki' type='number' step='0.01'><label>KD</label><input id='cfg_kd' type='number'><button onclick='savePid()'>保存PID</button></div></div>"
+    "<div class='card'><h2>页面锁（4位数字密码）<span id='lk_st' style='font-size:12px;color:#aaa'>--</span></h2>"
+    "<div class='row'><input id='new_pin' type='password' inputmode='numeric' maxlength='4' placeholder='新 4 位数字密码（留空则不改）'>"
+    "<button onclick='saveLock(1)'>启用/改密</button><button class='btn-off' onclick='saveLock(0)'>关闭锁</button></div></div>"
     "<div class='card'><h2>Wi-Fi 配网（2.4GHz）</h2><div style='font-size:12px;color:#888;margin-bottom:6px'>当前: <span id='wf'>--</span></div>"
     "<div class='row'><input id='ssid' placeholder='Wi-Fi 名称 (2.4G)'><input id='pass' type='password' placeholder='Wi-Fi 密码'></div>"
     "<div class='row'><button style='width:100%' onclick='saveWifi()'>保存 Wi-Fi 并重启连接</button></div></div>"
     "<div class='card'><h2>无线 OTA 升级</h2>"
     "<div class='row'><input id='ota_f' type='file' accept='.bin'><button onclick='doOta()'>上传升级</button></div>"
     "<div id='ota_m' class='msg'></div></div>"
-    "<script>let init=false;"
+    "<script>let init=false,pinBuf='',curPin=sessionStorage.getItem('esp_pin')||'',lockEn=true,unlocked=false;"
+    "function fmtT(s){let m=Math.floor(s/60),r=s%60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r;}"
+    "function drawDots(){for(let i=0;i<4;i++)document.getElementById('d'+i).className='dot'+(i<pinBuf.length?' f':'');}"
+    "function showLock(show){document.getElementById('lock_ov').style.display=show?'flex':'none';if(show){pinBuf='';drawDots();}}"
+    "function lockNow(){sessionStorage.removeItem('esp_pin');curPin='';unlocked=false;showLock(true);}"
+    "function pclr(){pinBuf='';document.getElementById('lk_err').innerText='';drawDots();}"
+    "function pdel(){pinBuf=pinBuf.slice(0,-1);drawDots();}"
+    "async function pk(n){if(pinBuf.length>=4)return;pinBuf+=String(n);document.getElementById('lk_err').innerText='';drawDots();"
+    "if(pinBuf.length===4){let r=await fetch('/api/unlock?pin='+pinBuf,{method:'POST'});"
+    "if(r.ok){curPin=pinBuf;sessionStorage.setItem('esp_pin',curPin);unlocked=true;showLock(false);}else{document.getElementById('lk_err').innerText='密码错误，请重试';pinBuf='';drawDots();}}}"
+    "document.addEventListener('keydown',e=>{if(document.getElementById('lock_ov').style.display==='flex'){if(e.key>='0'&&e.key<='9')pk(e.key);else if(e.key==='Backspace')pdel();}});"
+    "async function verifyStored(){if(!curPin){showLock(true);return;}let r=await fetch('/api/unlock?pin='+curPin,{method:'POST'});if(r.ok){unlocked=true;showLock(false);}else{lockNow();}}"
     "async function refresh(){try{let r=await fetch('/api/status');let d=await r.json();"
+    "lockEn=!!d.lock_en;document.getElementById('btn_lk').style.display=lockEn?'inline-block':'none';"
+    "document.getElementById('lk_st').innerText=lockEn?'已开启':'已关闭';"
+    "if(lockEn&&!unlocked&&document.getElementById('lock_ov').style.display!=='flex')verifyStored();"
+    "if(!lockEn)showLock(false);"
     "document.getElementById('t').innerText=d.temp!==null?d.temp.toFixed(1):'---';"
     "document.getElementById('tg').innerText=d.target;"
-    "let st=document.getElementById('st');st.innerText=d.heating?'加热中':'空闲';st.className='badge'+(d.heating?' on':'');"
+    "let st=document.getElementById('st');let txt=d.heating?'加热中':'空闲';"
+    "if(d.heating&&d.auto_off_min>0)txt+=' · '+fmtT(d.remain_sec);"
+    "st.innerText=txt;st.className='badge'+(d.heating?' on':'');"
     "document.getElementById('v').innerText=d.volt.toFixed(1)+'V';"
     "document.getElementById('c').innerText=d.curr.toFixed(2)+'A';"
     "document.getElementById('p').innerText=d.power.toFixed(1)+'W';"
@@ -282,20 +403,29 @@ static const char INDEX_HTML[] =
     "b.className='btn-m'+(d.heating&&d.target===d.presets[i]?' act':'');}"
     "if(!init){init=true;for(let i=0;i<3;i++)document.getElementById('i'+i).value=d.presets[i];"
     "document.getElementById('cfg_t').value=d.target;document.getElementById('cfg_p').value=d.max_power;"
-    "document.getElementById('cfg_r').value=d.shunt_res;document.getElementById('cfg_kp').value=d.kp;"
-    "document.getElementById('cfg_ki').value=d.ki.toFixed(3);document.getElementById('cfg_kd').value=d.kd;"
+    "document.getElementById('cfg_r').value=d.shunt_res;document.getElementById('cfg_tm').value=d.auto_off_min;"
+    "document.getElementById('cfg_kp').value=d.kp;document.getElementById('cfg_ki').value=d.ki.toFixed(3);document.getElementById('cfg_kd').value=d.kd;"
     "document.getElementById('ssid').value=d.ssid||'';}}catch(e){}}"
-    "async function post(u){let r=await fetch(u,{method:'POST'});let t=await r.text();if(!r.ok)alert(t);refresh();}"
+    "async function post(u){let r=await fetch(u,{method:'POST',headers:{'X-Pin':curPin}});let t=await r.text();"
+    "if(r.status===401){lockNow();return false;}if(!r.ok){alert(t);return false;}refresh();return true;}"
     "function setHeat(v){post('/api/heat?on='+v);}"
     "function applyM(i){post('/api/preset/apply?idx='+i);}"
-    "async function saveM(){for(let i=0;i<3;i++){let v=document.getElementById('i'+i).value;if(v!=='')await post('/api/preset/set?idx='+i+'&temp='+v);}alert('记忆槽已保存');}"
-    "function saveCfg(){let t=document.getElementById('cfg_t').value,p=document.getElementById('cfg_p').value,r=document.getElementById('cfg_r').value;post('/api/config?target='+t+'&max_power='+p+'&shunt_res='+r);}"
-    "function savePid(){let kp=document.getElementById('cfg_kp').value,ki=document.getElementById('cfg_ki').value,kd=document.getElementById('cfg_kd').value;post('/api/config?kp='+kp+'&ki='+ki+'&kd='+kd);}"
-    "function saveWifi(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);if(!s){alert('请输入 Wi-Fi 名称');return;}post('/api/wifi?ssid='+s+'&pass='+p);alert('已保存，设备正在重启连接...');}"
+    "async function saveM(){for(let i=0;i<3;i++){let v=document.getElementById('i'+i).value;if(v!=='')if(!await post('/api/preset/set?idx='+i+'&temp='+v))return;}alert('记忆槽已保存');}"
+    "async function saveCfg(){let t=document.getElementById('cfg_t').value,p=document.getElementById('cfg_p').value,r=document.getElementById('cfg_r').value,tm=document.getElementById('cfg_tm').value;"
+    "if(await post('/api/config?target='+t+'&max_power='+p+'&shunt_res='+r+'&auto_off_min='+tm))alert('参数已保存');}"
+    "async function savePid(){let kp=document.getElementById('cfg_kp').value,ki=document.getElementById('cfg_ki').value,kd=document.getElementById('cfg_kd').value;"
+    "if(await post('/api/config?kp='+kp+'&ki='+ki+'&kd='+kd))alert('PID 已保存');}"
+    "async function saveLock(en){let np=document.getElementById('new_pin').value.trim();"
+    "if(np!==''&&!/^\\d{4}$/.test(np)){alert('密码必须是 4 位数字');return;}"
+    "let u='/api/lock/set?enabled='+en+(np?'&new_pin='+np:'');"
+    "if(await post(u)){if(np){curPin=np;sessionStorage.setItem('esp_pin',curPin);document.getElementById('new_pin').value='';}"
+    "alert(en?(np?'页面锁已启用并更新密码':'页面锁已启用'):'页面锁已关闭');}}"
+    "async function saveWifi(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);"
+    "if(!s){alert('请输入 Wi-Fi 名称');return;}if(await post('/api/wifi?ssid='+s+'&pass='+p))alert('已保存，设备正在重启连接...');}"
     "function doOta(){let f=document.getElementById('ota_f').files[0];if(!f){alert('请先选择 .bin 固件文件');return;}"
-    "let m=document.getElementById('ota_m');let xhr=new XMLHttpRequest();xhr.open('POST','/api/ota',true);"
+    "let m=document.getElementById('ota_m');let xhr=new XMLHttpRequest();xhr.open('POST','/api/ota',true);xhr.setRequestHeader('X-Pin',curPin);"
     "xhr.upload.onprogress=e=>{if(e.lengthComputable)m.innerText='上传中 '+Math.round(e.loaded*100/e.total)+'%';};"
-    "xhr.onload=()=>{m.innerText=xhr.responseText;};xhr.onerror=()=>{m.innerText='上传失败';};xhr.send(f);}"
+    "xhr.onload=()=>{if(xhr.status===401)lockNow();m.innerText=xhr.responseText;};xhr.onerror=()=>{m.innerText='上传失败';};xhr.send(f);}"
     "refresh();setInterval(refresh,1000);</script></body></html>";
 
 static esp_err_t index_get_handler(httpd_req_t *req) {
@@ -310,6 +440,21 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     char wf[64];
     app_wifi_get_status_str(wf, sizeof(wf));
 
+    bool lock_en = true;
+    if (s_wifi_mutex) xSemaphoreTake(s_wifi_mutex, portMAX_DELAY);
+    lock_en = s_lock_enabled;
+    if (s_wifi_mutex) xSemaphoreGive(s_wifi_mutex);
+
+    uint32_t remain_sec = 0;
+    if (st.heating.on && st.heating.auto_off_min > 0 && st.heating.start_time > 0) {
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        const uint32_t elapsed_ms = now_ms - st.heating.start_time;
+        const uint32_t limit_ms = (uint32_t)st.heating.auto_off_min * 60000U;
+        if (limit_ms > elapsed_ms) {
+            remain_sec = (limit_ms - elapsed_ms + 999U) / 1000U;
+        }
+    }
+
     char temp_str[16];
     if (isfinite(st.temp.pt1000)) {
         snprintf(temp_str, sizeof(temp_str), "%.1f", (double)st.temp.pt1000);
@@ -317,12 +462,12 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
         snprintf(temp_str, sizeof(temp_str), "null");
     }
 
-    char json[384];
+    char json[448];
     snprintf(json,
              sizeof(json),
              "{\"temp\":%s,\"target\":%u,\"heating\":%s,\"volt\":%.2f,\"curr\":%.2f,\"power\":%.1f,"
-             "\"presets\":[%u,%u,%u],\"max_power\":%u,\"shunt_res\":%u,\"kp\":%.0f,\"ki\":%.3f,\"kd\":%.0f,"
-             "\"wifi\":\"%s\",\"ssid\":\"%s\"}",
+             "\"presets\":[%u,%u,%u],\"max_power\":%u,\"shunt_res\":%u,\"auto_off_min\":%u,\"remain_sec\":%u,"
+             "\"kp\":%.0f,\"ki\":%.3f,\"kd\":%.0f,\"lock_en\":%s,\"wifi\":\"%s\",\"ssid\":\"%s\"}",
              temp_str,
              (unsigned)st.temp.pid_target,
              st.heating.on ? "true" : "false",
@@ -334,9 +479,12 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
              (unsigned)st.temp.presets[2],
              (unsigned)st.heating.supply_max_power,
              (unsigned)st.power.shunt_res,
+             (unsigned)st.heating.auto_off_min,
+             (unsigned)remain_sec,
              (double)st.temp.pid.kp,
              (double)st.temp.pid.ki,
              (double)st.temp.pid.kd,
+             lock_en ? "true" : "false",
              wf,
              s_sta_ssid);
 
@@ -344,7 +492,34 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     return httpd_resp_sendstr(req, json);
 }
 
+static esp_err_t unlock_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
+    return httpd_resp_sendstr(req, "OK");
+}
+
+static esp_err_t lock_set_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
+    char s_en[8] = {0};
+    char s_np[16] = {0};
+    if (!get_query_param(req, "enabled", s_en, sizeof(s_en))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing enabled");
+        return ESP_OK;
+    }
+    bool en = (atoi(s_en) != 0);
+    bool has_np = get_query_param(req, "new_pin", s_np, sizeof(s_np)) && s_np[0] != '\0';
+    if (has_np && !is_valid_pin4(s_np)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "PIN must be 4 digits");
+        return ESP_OK;
+    }
+    if (wifi_save_lock(en, has_np ? s_np : NULL) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs save failed");
+        return ESP_OK;
+    }
+    return httpd_resp_sendstr(req, "OK");
+}
+
 static esp_err_t heat_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     char val[16];
     if (!get_query_param(req, "on", val, sizeof(val))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing on");
@@ -362,10 +537,14 @@ static esp_err_t heat_post_handler(httpd_req_t *req) {
     app_event_t ev = {.type = APP_EVENT_SET_HEATING};
     ev.value.b = on;
     (void)app_events_post(&ev, 0);
+    if (on) {
+        web_beep_start();
+    }
     return httpd_resp_sendstr(req, "OK");
 }
 
 static esp_err_t preset_apply_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     char val[16];
     if (!get_query_param(req, "idx", val, sizeof(val))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing idx");
@@ -392,10 +571,12 @@ static esp_err_t preset_apply_post_handler(httpd_req_t *req) {
     app_event_t ev_h = {.type = APP_EVENT_SET_HEATING};
     ev_h.value.b = true;
     (void)app_events_post(&ev_h, 0);
+    web_beep_start();
     return httpd_resp_sendstr(req, "OK");
 }
 
 static esp_err_t preset_set_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     char s_idx[16], s_temp[16];
     if (!get_query_param(req, "idx", s_idx, sizeof(s_idx)) || !get_query_param(req, "temp", s_temp, sizeof(s_temp))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing params");
@@ -415,6 +596,7 @@ static esp_err_t preset_set_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t config_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     char val[24];
     if (get_query_param(req, "target", val, sizeof(val))) {
         int v = atoi(val);
@@ -437,6 +619,14 @@ static esp_err_t config_post_handler(httpd_req_t *req) {
         if (v >= 1 && v <= 20) {
             app_event_t ev = {.type = APP_EVENT_SET_SHUNT_RES};
             ev.value.u8 = (uint8_t)v;
+            (void)app_events_post(&ev, 0);
+        }
+    }
+    if (get_query_param(req, "auto_off_min", val, sizeof(val))) {
+        int v = atoi(val);
+        if (v >= 0 && v <= APP_AUTO_OFF_MAX_MIN) {
+            app_event_t ev = {.type = APP_EVENT_SET_AUTO_OFF_MIN};
+            ev.value.u16 = (uint16_t)v;
             (void)app_events_post(&ev, 0);
         }
     }
@@ -468,6 +658,7 @@ static esp_err_t config_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t wifi_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     char ssid[33] = {0};
     char pass[65] = {0};
     if (!get_query_param(req, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
@@ -486,6 +677,7 @@ static esp_err_t wifi_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t ota_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
     app_event_t ev = {.type = APP_EVENT_SET_HEATING};
     ev.value.b = false;
     (void)app_events_post(&ev, 0);
@@ -557,13 +749,15 @@ static esp_err_t ota_post_handler(httpd_req_t *req) {
 static void start_http_server(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = 12;
 
     if (httpd_start(&s_httpd, &config) != ESP_OK) return;
 
     static const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = index_get_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_get_handler},
+        {.uri = "/api/unlock", .method = HTTP_POST, .handler = unlock_post_handler},
+        {.uri = "/api/lock/set", .method = HTTP_POST, .handler = lock_set_post_handler},
         {.uri = "/api/heat", .method = HTTP_POST, .handler = heat_post_handler},
         {.uri = "/api/preset/apply", .method = HTTP_POST, .handler = preset_apply_post_handler},
         {.uri = "/api/preset/set", .method = HTTP_POST, .handler = preset_set_post_handler},

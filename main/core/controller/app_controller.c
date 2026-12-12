@@ -58,6 +58,12 @@ static void controller_handle_event(const app_event_t *event) {
                      0.1,
                      0.05,
                      5);
+            } else if (event->reason == APP_STOP_REASON_TIMEOUT) {
+                beep(snapshot.config.buzzer_note,
+                     calculate_buzzer_volume(snapshot.config.buzzer_volume < 1 ? 1 : snapshot.config.buzzer_volume),
+                     0.12,
+                     0.08,
+                     5);
             } else {
                 beep(snapshot.config.buzzer_note,
                      calculate_buzzer_volume(snapshot.config.buzzer_volume < 1 ? 1 : snapshot.config.buzzer_volume),
@@ -128,6 +134,9 @@ static void controller_handle_event(const app_event_t *event) {
             break;
         case APP_EVENT_SET_SOFT_START_TIME:
             app_state_set_soft_start_time(event->value.u8);
+            break;
+        case APP_EVENT_SET_AUTO_OFF_MIN:
+            app_state_set_auto_off_min(event->value.u16);
             break;
 
         case APP_EVENT_REFLOW_SET_PROFILE:
