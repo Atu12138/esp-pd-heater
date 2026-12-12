@@ -180,17 +180,14 @@ void app_pd_update(void) {
             app_strbuf_append(&sb, get_current_setting_string(src_current));
             uint8_t det_v = husb238_volt_to_v(src_voltage);
             uint16_t det_ma = husb238_curr_to_ma(src_current);
-            pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
-            if (det_v >= 5 && det_ma >= 500) {
-                app_strbuf_appendf(&sb, " (%uW)", (unsigned)((uint32_t)det_v * det_ma / 1000U));
-            }
-            app_strbuf_append(&sb, "\n");
 
             // 检测支持的电压
             app_strbuf_append(&sb, "--------- PDO: ----------\n");
             HUSB238_PDSelection pd_selection_list[] = {PD_SRC_5V, PD_SRC_9V, PD_SRC_12V, PD_SRC_15V, PD_SRC_18V, PD_SRC_20V};
 
             pd_state.max_voltage = PD_VOLT_5V;
+            uint8_t pdo_max_v = 0;
+            uint16_t pdo_max_ma = 0;
             for (size_t i = 0; i < sizeof(pd_selection_list) / sizeof(pd_selection_list[0]); i++) {
                 bool is_voltage_detected = husb238_is_voltage_detected(husb238, pd_selection_list[i]);
                 app_strbuf_append(&sb, get_pd_selection_string(pd_selection_list[i]));
@@ -198,11 +195,24 @@ void app_pd_update(void) {
 
                 if (is_voltage_detected) {
                     pd_state.max_voltage = i;
-                    HUSB238_CurrentSetting currentDetected;
+                    HUSB238_CurrentSetting currentDetected = CURRENT_0_5_A;
                     husb238_current_detected(husb238, pd_selection_list[i], &currentDetected);
                     app_strbuf_append(&sb, get_current_setting_string(currentDetected));
+                    pdo_max_v = voltage_map[i];
+                    pdo_max_ma = husb238_curr_to_ma(currentDetected);
                 }
                 app_strbuf_append(&sb, "\n");
+            }
+
+            if (det_v < 5 && pdo_max_v >= 5) {
+                det_v = pdo_max_v;
+                det_ma = pdo_max_ma;
+            }
+            pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
+            if (det_v >= 5 && det_ma >= 500) {
+                app_strbuf_appendf(&sb, "AUTO PD: %uV %.2fA (%uW)\n",
+                                   (unsigned)det_v, (double)det_ma / 1000.0,
+                                   (unsigned)((uint32_t)det_v * det_ma / 1000U));
             }
 
             // 添加 5V 信息

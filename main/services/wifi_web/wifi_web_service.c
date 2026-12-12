@@ -441,6 +441,13 @@ static esp_err_t index_get_handler(httpd_req_t *req) {
     return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t pd_info_get_handler(httpd_req_t *req) {
+    char info[512] = {0};
+    app_pd_get_info_text_copy(info, sizeof(info));
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(req, info);
+}
+
 static esp_err_t status_get_handler(httpd_req_t *req) {
     app_state_t st = {0};
     app_state_snapshot(&st);
@@ -783,6 +790,7 @@ static void start_http_server(void) {
     static const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = index_get_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_get_handler},
+        {.uri = "/api/pd_info", .method = HTTP_GET, .handler = pd_info_get_handler},
         {.uri = "/api/unlock", .method = HTTP_POST, .handler = unlock_post_handler},
         {.uri = "/api/lock/set", .method = HTTP_POST, .handler = lock_set_post_handler},
         {.uri = "/api/heat", .method = HTTP_POST, .handler = heat_post_handler},
