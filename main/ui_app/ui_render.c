@@ -248,7 +248,7 @@ static void ui_render_task(void *pvParameter) {
                 lv_slider_set_value(ui_SliderSetTemp, (int32_t)st.temp.pid_target, LV_ANIM_OFF);
             }
         }
-        app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.heating.on, st.temp.presets);
+        app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.power.power, st.heating.on, st.temp.presets);
 
         bsp_display_unlock();
 

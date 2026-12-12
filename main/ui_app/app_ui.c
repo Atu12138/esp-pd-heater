@@ -65,6 +65,7 @@ static bool s_reflow_start_ignore_click_once = false;
 // 记忆温度预设页（M1 / M2 / M3）
 static lv_obj_t *s_preset_page = NULL;
 static lv_obj_t *s_preset_label_temp = NULL;
+static lv_obj_t *s_preset_label_power = NULL;
 static lv_obj_t *s_preset_label_status = NULL;
 static lv_obj_t *s_preset_btns[APP_TEMP_PRESET_COUNT] = {NULL};
 static lv_obj_t *s_preset_btn_val_labels[APP_TEMP_PRESET_COUNT] = {NULL};
@@ -973,6 +974,11 @@ static void preset_page_create(lv_group_t *g) {
     lv_obj_set_style_text_font(s_preset_label_temp, &ui_font_SmileySans15, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(s_preset_label_temp, lv_color_hex(0xDDDDDD), LV_PART_MAIN | LV_STATE_DEFAULT);
 
+    s_preset_label_power = lv_label_create(top_bar);
+    lv_label_set_text(s_preset_label_power, "0W");
+    lv_obj_set_style_text_font(s_preset_label_power, &ui_font_NovaMono13, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(s_preset_label_power, lv_color_hex(0x777777), LV_PART_MAIN | LV_STATE_DEFAULT);
+
     s_preset_label_status = lv_label_create(top_bar);
     lv_label_set_text(s_preset_label_status, "空闲");
     lv_obj_set_style_text_font(s_preset_label_status, &ui_font_SmileySans15, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -1029,7 +1035,7 @@ static void preset_page_create(lv_group_t *g) {
     }
 }
 
-void app_ui_preset_render(float real_temp, uint16_t target_temp, bool heating_on, const uint16_t *presets) {
+void app_ui_preset_render(float real_temp, uint16_t target_temp, float power_w, bool heating_on, const uint16_t *presets) {
     if (s_preset_page == NULL) return;
 
     char buf[24];
@@ -1039,6 +1045,19 @@ void app_ui_preset_render(float real_temp, uint16_t target_temp, bool heating_on
         snprintf(buf, sizeof(buf), "---/%u℃", (unsigned)target_temp);
     }
     lv_label_set_text(s_preset_label_temp, buf);
+
+    if (s_preset_label_power != NULL) {
+        if (isfinite(power_w) && power_w >= 0.0f) {
+            snprintf(buf, sizeof(buf), "%dW", (int)lroundf(power_w));
+            lv_obj_set_style_text_color(s_preset_label_power,
+                                        power_w >= 1.0f ? lv_color_hex(0xF5A623) : lv_color_hex(0x777777),
+                                        LV_PART_MAIN | LV_STATE_DEFAULT);
+        } else {
+            snprintf(buf, sizeof(buf), "--W");
+            lv_obj_set_style_text_color(s_preset_label_power, lv_color_hex(0x777777), LV_PART_MAIN | LV_STATE_DEFAULT);
+        }
+        lv_label_set_text(s_preset_label_power, buf);
+    }
 
     if (s_preset_edit_idx >= 0) {
         snprintf(buf, sizeof(buf), "EDIT M%d", (int)s_preset_edit_idx + 1);
@@ -1358,7 +1377,7 @@ void lvgl_widgets_values_init(void) {
     lv_slider_set_value(ui_SliderSetRPcb, st.heating.pcb_r_at_20c, LV_ANIM_OFF);
 
     // 初始化记忆温度槽显示
-    app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.heating.on, st.temp.presets);
+    app_ui_preset_render(st.temp.pt1000, st.temp.pid_target, st.power.power, st.heating.on, st.temp.presets);
 
     bsp_display_unlock();
 }

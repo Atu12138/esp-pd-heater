@@ -18,5 +18,5 @@ void lvgl_widgets_values_init(void);
 // UI background tasks (render loop, chart updates, etc.)
 void app_ui_render_start(void);
 void app_ui_data_record_start(void);
-void app_ui_preset_render(float real_temp, uint16_t target_temp, bool heating_on, const uint16_t *presets);
+void app_ui_preset_render(float real_temp, uint16_t target_temp, float power_w, bool heating_on, const uint16_t *presets);
 void app_ui_apply_page_layout(void);
