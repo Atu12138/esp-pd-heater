@@ -1164,9 +1164,134 @@ void app_lvgl_display(void) {
 
     bsp_display_unlock();
 
+    // 应用用户自定义的滚轮页面显示、顺序与主页
+    app_ui_apply_page_layout();
+
     // UI background tasks (single writer for LVGL updates)
     app_ui_render_start();
     app_ui_data_record_start();
+}
+
+static lv_obj_t *ui_get_page_container(uint8_t page_id) {
+    switch (page_id) {
+        case 0: return ui_ContainerPageM1;
+        case 1: return ui_ContainerPageReflowRun;
+        case 2: return ui_ContainerPage0;
+        case 3: return ui_ContainerPageM2;
+        case 4: return s_preset_page;
+        case 5: return ui_ContainerPage1;
+        case 6: return ui_ContainerPage2;
+        case 7: return ui_ContainerPage4;
+        case 8: return ui_ContainerPage3;
+        case 9: return ui_ContainerPage5;
+        default: return NULL;
+    }
+}
+
+static lv_obj_t *ui_add_page_widgets_to_group(lv_group_t *g, uint8_t page_id) {
+    switch (page_id) {
+        case 0:
+            lv_group_add_obj(g, ui_ButtonChartRestart);
+            return ui_ButtonChartRestart;
+        case 1:
+            lv_group_add_obj(g, ui_ButtonReflowRunSelect);
+            lv_group_add_obj(g, ui_ButtonReflowRunEdit);
+            lv_group_add_obj(g, ui_ButtonReflowRunStart);
+            return ui_ButtonReflowRunSelect;
+        case 2:
+            lv_group_add_obj(g, ui_ButtonHeatingToggle);
+            return ui_ButtonHeatingToggle;
+        case 3:
+            lv_group_add_obj(g, ui_ContainerPageM2);
+            return ui_ContainerPageM2;
+        case 4:
+            for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
+                if (s_preset_btns[i]) lv_group_add_obj(g, s_preset_btns[i]);
+            }
+            return s_preset_btns[0];
+        case 5:
+            lv_group_add_obj(g, ui_SliderSetTemp);
+            lv_group_add_obj(g, ui_SliderSetKp);
+            lv_group_add_obj(g, ui_SliderSetKi);
+            lv_group_add_obj(g, ui_SliderSetKd);
+            return ui_SliderSetTemp;
+        case 6:
+            lv_group_add_obj(g, ui_SliderSetMaxPower);
+            lv_group_add_obj(g, ui_SliderSetRPcb);
+            lv_group_add_obj(g, ui_SliderSetRDiv);
+            lv_group_add_obj(g, ui_SliderSetADCOffset);
+            return ui_SliderSetMaxPower;
+        case 7:
+            lv_group_add_obj(g, ui_SliderSetMinVolt);
+            lv_group_add_obj(g, ui_SliderSetShuntR);
+            lv_group_add_obj(g, ui_SliderSetSoftStartTime);
+            return ui_SliderSetMinVolt;
+        case 8:
+            lv_group_add_obj(g, ui_SliderSetBL);
+            lv_group_add_obj(g, ui_SliderSetVol);
+            lv_group_add_obj(g, ui_SliderSetNote);
+            lv_group_add_obj(g, ui_SliderSetTiltThreshold);
+            return ui_SliderSetBL;
+        case 9:
+            lv_group_add_obj(g, ui_ContainerPage5);
+            return ui_ContainerPage5;
+        default:
+            return NULL;
+    }
+}
+
+void app_ui_apply_page_layout(void) {
+    if (s_ui_group == NULL || ui_Screen1 == NULL) return;
+
+    app_state_t st = {0};
+    app_state_snapshot(&st);
+
+    uint16_t mask = st.config.ui_page_mask & APP_UI_PAGE_MASK_ALL;
+    if (mask == 0) mask = (uint16_t)(1U << APP_UI_DEFAULT_HOME_PAGE);
+
+    bsp_display_lock(0);
+
+    lv_group_set_editing(s_ui_group, false);
+    lv_group_remove_all_objs(s_ui_group);
+
+    lv_obj_t *home_focus = NULL;
+    lv_obj_t *home_cont = NULL;
+    lv_obj_t *first_focus = NULL;
+    lv_obj_t *first_cont = NULL;
+
+    for (int i = 0; i < APP_UI_PAGE_COUNT; i++) {
+        uint8_t pid = st.config.ui_page_order[i];
+        lv_obj_t *cont = ui_get_page_container(pid);
+        if (cont == NULL) continue;
+
+        lv_obj_move_to_index(cont, i);
+        if (mask & (1U << pid)) {
+            lv_obj_clear_flag(cont, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_t *w = ui_add_page_widgets_to_group(s_ui_group, pid);
+            if (first_focus == NULL) {
+                first_focus = w;
+                first_cont = cont;
+            }
+            if (pid == st.config.ui_home_page) {
+                home_focus = w;
+                home_cont = cont;
+            }
+        } else {
+            lv_obj_add_flag(cont, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    lv_obj_t *target_focus = home_focus ? home_focus : first_focus;
+    lv_obj_t *target_cont = home_cont ? home_cont : first_cont;
+    if (target_cont != NULL) {
+        lv_obj_update_layout(ui_Screen1);
+        lv_obj_scroll_to_view_recursive(target_cont, LV_ANIM_OFF);
+    }
+    if (target_focus != NULL) {
+        lv_group_focus_obj(target_focus);
+    }
+
+    bsp_display_unlock();
 }
 
 void update_slider_and_label(lv_obj_t *label, lv_obj_t *slider, const char *format, int value) {

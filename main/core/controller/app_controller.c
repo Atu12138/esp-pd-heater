@@ -3,6 +3,7 @@
 #include "app_buzzer.h"
 #include "app_events.h"
 #include "app_lcd_variant.h"
+#include "app_services.h"
 #include "app_state.h"
 #include "beep.h"
 #include "bsp/esp-bsp.h"
@@ -105,6 +106,7 @@ static void controller_handle_event(const app_event_t *event) {
             break;
         case APP_EVENT_SET_BRIGHTNESS:
             app_state_set_brightness(event->value.u8);
+            app_screen_wake();
             bsp_display_brightness_set(event->value.u8, 0);
             break;
         case APP_EVENT_SET_BUZZER_VOLUME:
@@ -140,6 +142,10 @@ static void controller_handle_event(const app_event_t *event) {
             break;
         case APP_EVENT_SET_AUTO_PD_POWER:
             app_state_set_auto_pd_power(event->value.b);
+            break;
+        case APP_EVENT_SET_SCREEN_SLEEP_S:
+            app_state_set_screen_sleep_s(event->value.u16);
+            app_screen_wake();
             break;
 
         case APP_EVENT_REFLOW_SET_PROFILE:

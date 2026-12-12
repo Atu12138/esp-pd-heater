@@ -23,7 +23,14 @@ typedef struct {
     button_handle_t btn_handle; /* Encoder button handlers */
     lv_indev_drv_t indev_drv;   /* LVGL input device driver */
     bool btn_enter;             /* Encoder button enter state */
+    bool swallow_btn;           /* Swallow current press+release after wake */
 } _lvgl_port_encoder_ctx_t;
+
+__attribute__((weak)) bool bsp_encoder_input_hook(bool is_btn, bool pressed) {
+    (void)is_btn;
+    (void)pressed;
+    return false;
+}
 
 /*******************************************************************************
  * Function definitions
@@ -117,7 +124,9 @@ static void _lvgl_port_encoder_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *
     if (last_v ^ invd) {
         last_v = invd;
         data->enc_diff = (KNOB_LEFT == event) ? (-1) : ((KNOB_RIGHT == event) ? (1) : (0));
-        // if (data->enc_diff) bsp_buzzer_beep_encoder();
+        if (data->enc_diff != 0 && bsp_encoder_input_hook(false, false)) {
+            data->enc_diff = 0;
+        }
     } else {
         data->enc_diff = 0;
     }
@@ -130,8 +139,14 @@ static void _lvgl_port_encoder_btn_down_handler(void *arg, void *arg2) {
     if (ctx && button) {
         /* ENTER */
         if (button == ctx->btn_handle) {
-            ctx->btn_enter = true;
             bsp_buzzer_beep_encoder();
+            if (bsp_encoder_input_hook(true, true)) {
+                ctx->swallow_btn = true;
+                ctx->btn_enter = false;
+            } else {
+                ctx->swallow_btn = false;
+                ctx->btn_enter = true;
+            }
         }
     }
 }
@@ -142,7 +157,12 @@ static void _lvgl_port_encoder_btn_up_handler(void *arg, void *arg2) {
     if (ctx && button) {
         /* ENTER */
         if (button == ctx->btn_handle) {
-            ctx->btn_enter = false;
+            if (ctx->swallow_btn) {
+                ctx->swallow_btn = false;
+                ctx->btn_enter = false;
+            } else {
+                ctx->btn_enter = false;
+            }
         }
     }
 }

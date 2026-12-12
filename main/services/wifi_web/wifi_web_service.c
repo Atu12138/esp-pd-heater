@@ -9,7 +9,9 @@
 
 #include "app_buzzer.h"
 #include "app_events.h"
+#include "app_services.h"
 #include "app_state.h"
+#include "app_ui.h"
 #include "app_usb_pd.h"
 #include "beep.h"
 #include "esp_event.h"
@@ -336,6 +338,10 @@ static const char INDEX_HTML[] =
     ".pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}"
     ".pad button{padding:14px;font-size:20px;background:#2a2a2a;border-radius:10px}"
     ".pad button.fn{font-size:14px;background:#333;color:#bbb}"
+    ".pg-item{display:flex;align-items:center;gap:6px;background:#252525;border:1px solid #333;border-radius:8px;padding:6px 8px;margin-top:6px}"
+    ".pg-item input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#1ad1b2;flex-shrink:0}"
+    ".pg-name{flex:1;font-size:13px;color:#eee}.pg-btn{padding:4px 8px;font-size:12px;background:#333}"
+    ".pg-btn.hm{background:#148f77;color:#fff}"
     "</style></head><body>"
     "<div id='lock_ov'><div class='lk-box'><div style='font-size:18px;font-weight:700;color:#88c0d0'>🔒 页面已锁定</div>"
     "<div style='font-size:12px;color:#888;margin-top:4px'>请输入 4 位数字密码（默认 1234）</div>"
@@ -365,8 +371,12 @@ static const char INDEX_HTML[] =
     "<button id='btn_apd' class='btn-lk' onclick='toggleAutoPd()'>自动设功率: --</button></div>"
     "<div class='row'><label>目标温度</label><input id='cfg_t' type='number' min='0' max='300'><label>最大功率W</label><input id='cfg_p' type='number' min='5' max='200'></div>"
     "<div class='row'><label>采样电阻mR</label><input id='cfg_r' type='number' min='1' max='20'><label>定时关停(分)</label><input id='cfg_tm' type='number' min='0' max='180' placeholder='0=关闭'></div>"
-    "<div class='row'><span style='font-size:12px;color:#888;flex:1'>定时设为 0 表示不限时，设置后默认生效，到时自动停止并响 5 声</span><button onclick='saveCfg()'>保存参数</button></div>"
+    "<div class='row'><label>屏幕待机(秒)</label><input id='cfg_slp' type='number' min='0' max='3600' placeholder='0=常亮'><button onclick='saveCfg()'>保存参数</button></div>"
+    "<div class='row'><span style='font-size:12px;color:#888;flex:1'>定时 0=不限时(到时响5声)；待机 0=常亮(加热时禁止息屏，按滚轮唤醒)</span></div>"
     "<div class='row'><label>KP</label><input id='cfg_kp' type='number'><label>KI</label><input id='cfg_ki' type='number' step='0.01'><label>KD</label><input id='cfg_kd' type='number'><button onclick='savePid()'>保存PID</button></div></div>"
+    "<div class='card'><h2>机身滚轮页面管理</h2><div style='font-size:12px;color:#888;margin-bottom:4px'>勾选要显示的页面，可用 ↑/↓ 调整顺序，并指定开机主页（实时生效）</div>"
+    "<div id='pg_list'></div>"
+    "<div class='row'><button style='flex:1' onclick='savePages()'>保存页面布局</button><button class='btn-lk' style='padding:9px 12px;font-size:14px' onclick='resetPages()'>恢复默认</button></div></div>"
     "<div class='card'><h2>页面锁（4位数字密码）<span id='lk_st' style='font-size:12px;color:#aaa'>--</span></h2>"
     "<div class='row'><input id='new_pin' type='password' inputmode='numeric' maxlength='4' placeholder='新 4 位数字密码（留空则不改）'>"
     "<button onclick='saveLock(1)'>启用/改密</button><button class='btn-off' onclick='saveLock(0)'>关闭锁</button></div></div>"
@@ -377,6 +387,18 @@ static const char INDEX_HTML[] =
     "<div class='row'><input id='ota_f' type='file' accept='.bin'><button onclick='doOta()'>上传升级</button></div>"
     "<div id='ota_m' class='msg'></div></div>"
     "<script>let init=false,pinBuf='',curPin=sessionStorage.getItem('esp_pin')||'',lockEn=true,unlocked=false,autoPd=true;"
+    "const PG_NAMES=['实时曲线','回流焊','简洁面板','大数字主界面','记忆温度槽 M1-M3','温度与 PID','功率与校准','电源保护','系统设置','系统信息 (Info)'];"
+    "let pgMask=1023,pgHome=3,pgOrd=[0,1,2,3,4,5,6,7,8,9];"
+    "function renderPages(){let h='';for(let i=0;i<pgOrd.length;i++){let id=pgOrd[i];let chk=(pgMask&(1<<id))?'checked':'';let isH=(pgHome===id);"
+    "h+=\"<div class='pg-item'><input type='checkbox' \"+chk+\" onchange='togPg(\"+id+\",this.checked)'><span class='pg-name'>\"+PG_NAMES[id]+\"</span>\""
+    "+\"<button class='pg-btn' onclick='mvPg(\"+i+\",-1)'>↑</button><button class='pg-btn' onclick='mvPg(\"+i+\",1)'>↓</button>\""
+    "+\"<button class='pg-btn\"+(isH?' hm':'')+\"' onclick='setHm(\"+id+\")'>\"+(isH?'当前主页':'设为主页')+\"</button></div>\";}"
+    "document.getElementById('pg_list').innerHTML=h;}"
+    "function togPg(id,on){if(on)pgMask|=(1<<id);else{let m=pgMask&~(1<<id);if(m===0){alert('至少保留 1 个显示页面');renderPages();return;}pgMask=m;if(pgHome===id){for(let x of pgOrd)if(pgMask&(1<<x)){pgHome=x;break;}}}renderPages();}"
+    "function mvPg(i,d){let j=i+d;if(j<0||j>=pgOrd.length)return;let t=pgOrd[i];pgOrd[i]=pgOrd[j];pgOrd[j]=t;renderPages();}"
+    "function setHm(id){pgMask|=(1<<id);pgHome=id;renderPages();}"
+    "async function savePages(){if(await post('/api/ui/pages?mask='+pgMask+'&home='+pgHome+'&order='+pgOrd.join(',')))alert('页面布局已保存并生效');}"
+    "async function resetPages(){pgMask=1023;pgHome=3;pgOrd=[0,1,2,3,4,5,6,7,8,9];renderPages();await savePages();}"
     "function fmtT(s){let m=Math.floor(s/60),r=s%60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r;}"
     "function drawDots(){for(let i=0;i<4;i++)document.getElementById('d'+i).className='dot'+(i<pinBuf.length?' f':'');}"
     "function showLock(show){document.getElementById('lock_ov').style.display=show?'flex':'none';if(show){pinBuf='';drawDots();}}"
@@ -410,7 +432,8 @@ static const char INDEX_HTML[] =
     "b.className='btn-m'+(d.heating&&d.target===d.presets[i]?' act':'');}"
     "if(!init){init=true;for(let i=0;i<3;i++)document.getElementById('i'+i).value=d.presets[i];"
     "document.getElementById('cfg_t').value=d.target;document.getElementById('cfg_p').value=d.max_power;"
-    "document.getElementById('cfg_r').value=d.shunt_res;document.getElementById('cfg_tm').value=d.auto_off_min;"
+    "document.getElementById('cfg_r').value=d.shunt_res;document.getElementById('cfg_tm').value=d.auto_off_min;document.getElementById('cfg_slp').value=d.screen_sleep_s;"
+    "pgMask=d.page_mask;pgHome=d.home_page;if(Array.isArray(d.page_order)&&d.page_order.length===10)pgOrd=d.page_order.slice();renderPages();"
     "document.getElementById('cfg_kp').value=d.kp;document.getElementById('cfg_ki').value=d.ki.toFixed(3);document.getElementById('cfg_kd').value=d.kd;"
     "document.getElementById('ssid').value=d.ssid||'';}}catch(e){}}"
     "async function post(u){let r=await fetch(u,{method:'POST',headers:{'X-Pin':curPin}});let t=await r.text();"
@@ -419,8 +442,8 @@ static const char INDEX_HTML[] =
     "function toggleAutoPd(){post('/api/config?auto_pd='+(autoPd?0:1));}"
     "function applyM(i){post('/api/preset/apply?idx='+i);}"
     "async function saveM(){for(let i=0;i<3;i++){let v=document.getElementById('i'+i).value;if(v!=='')if(!await post('/api/preset/set?idx='+i+'&temp='+v))return;}alert('记忆槽已保存');}"
-    "async function saveCfg(){let t=document.getElementById('cfg_t').value,p=document.getElementById('cfg_p').value,r=document.getElementById('cfg_r').value,tm=document.getElementById('cfg_tm').value;"
-    "if(await post('/api/config?target='+t+'&max_power='+p+'&shunt_res='+r+'&auto_off_min='+tm))alert('参数已保存');}"
+    "async function saveCfg(){let t=document.getElementById('cfg_t').value,p=document.getElementById('cfg_p').value,r=document.getElementById('cfg_r').value,tm=document.getElementById('cfg_tm').value,slp=document.getElementById('cfg_slp').value;"
+    "if(await post('/api/config?target='+t+'&max_power='+p+'&shunt_res='+r+'&auto_off_min='+tm+'&screen_sleep_s='+slp))alert('参数已保存');}"
     "async function savePid(){let kp=document.getElementById('cfg_kp').value,ki=document.getElementById('cfg_ki').value,kd=document.getElementById('cfg_kd').value;"
     "if(await post('/api/config?kp='+kp+'&ki='+ki+'&kd='+kd))alert('PID 已保存');}"
     "async function saveLock(en){let np=document.getElementById('new_pin').value.trim();"
@@ -482,11 +505,20 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     uint16_t pd_w = 0;
     (void)app_pd_get_contract(&pd_v, &pd_ma, &pd_w);
 
-    char json[512];
+    char ord_str[48];
+    snprintf(ord_str, sizeof(ord_str), "[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]",
+             (unsigned)st.config.ui_page_order[0], (unsigned)st.config.ui_page_order[1],
+             (unsigned)st.config.ui_page_order[2], (unsigned)st.config.ui_page_order[3],
+             (unsigned)st.config.ui_page_order[4], (unsigned)st.config.ui_page_order[5],
+             (unsigned)st.config.ui_page_order[6], (unsigned)st.config.ui_page_order[7],
+             (unsigned)st.config.ui_page_order[8], (unsigned)st.config.ui_page_order[9]);
+
+    char json[640];
     snprintf(json,
              sizeof(json),
              "{\"temp\":%s,\"target\":%u,\"heating\":%s,\"volt\":%.2f,\"curr\":%.2f,\"power\":%.1f,"
              "\"presets\":[%u,%u,%u],\"max_power\":%u,\"shunt_res\":%u,\"auto_off_min\":%u,\"remain_sec\":%u,"
+             "\"screen_sleep_s\":%u,\"screen_asleep\":%s,\"page_mask\":%u,\"home_page\":%u,\"page_order\":%s,"
              "\"pd_v\":%u,\"pd_ma\":%u,\"pd_w\":%u,\"auto_pd\":%s,"
              "\"kp\":%.0f,\"ki\":%.3f,\"kd\":%.0f,\"lock_en\":%s,\"wifi\":\"%s\",\"ssid\":\"%s\"}",
              temp_str,
@@ -502,6 +534,11 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
              (unsigned)st.power.shunt_res,
              (unsigned)st.heating.auto_off_min,
              (unsigned)remain_sec,
+             (unsigned)st.config.screen_sleep_s,
+             app_screen_is_asleep() ? "true" : "false",
+             (unsigned)st.config.ui_page_mask,
+             (unsigned)st.config.ui_home_page,
+             ord_str,
              (unsigned)pd_v,
              (unsigned)pd_ma,
              (unsigned)pd_w,
@@ -664,6 +701,14 @@ static esp_err_t config_post_handler(httpd_req_t *req) {
             app_pd_reapply_auto_power();
         }
     }
+    if (get_query_param(req, "screen_sleep_s", val, sizeof(val))) {
+        int v = atoi(val);
+        if (v >= 0 && v <= APP_SCREEN_SLEEP_MAX_S) {
+            app_event_t ev = {.type = APP_EVENT_SET_SCREEN_SLEEP_S};
+            ev.value.u16 = (uint16_t)v;
+            (void)app_events_post(&ev, 0);
+        }
+    }
     if (get_query_param(req, "kp", val, sizeof(val))) {
         float v = strtof(val, NULL);
         if (v >= 0.0f && v <= 300.0f) {
@@ -688,6 +733,36 @@ static esp_err_t config_post_handler(httpd_req_t *req) {
             (void)app_events_post(&ev, 0);
         }
     }
+    return httpd_resp_sendstr(req, "OK");
+}
+
+static esp_err_t ui_pages_post_handler(httpd_req_t *req) {
+    if (!check_pin_auth(req)) return ESP_OK;
+    char s_mask[16] = {0}, s_home[16] = {0}, s_ord[64] = {0};
+    if (!get_query_param(req, "mask", s_mask, sizeof(s_mask)) ||
+        !get_query_param(req, "home", s_home, sizeof(s_home)) ||
+        !get_query_param(req, "order", s_ord, sizeof(s_ord))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing params");
+        return ESP_OK;
+    }
+
+    uint16_t mask = (uint16_t)atoi(s_mask);
+    uint8_t home = (uint8_t)atoi(s_home);
+    uint8_t order[APP_UI_PAGE_COUNT] = {0};
+    int count = 0;
+    char *p = s_ord;
+    while (*p && count < APP_UI_PAGE_COUNT) {
+        order[count++] = (uint8_t)strtol(p, &p, 10);
+        if (*p == ',') p++;
+    }
+    if (count != APP_UI_PAGE_COUNT) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid order");
+        return ESP_OK;
+    }
+
+    app_state_set_ui_pages(mask, home, order);
+    app_ui_apply_page_layout();
+    app_screen_wake();
     return httpd_resp_sendstr(req, "OK");
 }
 
@@ -783,7 +858,7 @@ static esp_err_t ota_post_handler(httpd_req_t *req) {
 static void start_http_server(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 14;
 
     if (httpd_start(&s_httpd, &config) != ESP_OK) return;
 
@@ -797,6 +872,7 @@ static void start_http_server(void) {
         {.uri = "/api/preset/apply", .method = HTTP_POST, .handler = preset_apply_post_handler},
         {.uri = "/api/preset/set", .method = HTTP_POST, .handler = preset_set_post_handler},
         {.uri = "/api/config", .method = HTTP_POST, .handler = config_post_handler},
+        {.uri = "/api/ui/pages", .method = HTTP_POST, .handler = ui_pages_post_handler},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post_handler},
         {.uri = "/api/ota", .method = HTTP_POST, .handler = ota_post_handler},
     };

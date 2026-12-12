@@ -27,11 +27,19 @@
 #define NVS_KEY_PRESET_TEMP_2 "pPre2"             // 记忆温度槽 3
 #define NVS_KEY_HEAT_TIMER_MIN "hTimerMin"        // 定时自动停止加热时间(分钟), 0=关闭
 #define NVS_KEY_AUTO_PD_POWER "autoPdPwr"         // 自动识别PD报文并设置最大功率(0=关,1=开)
+#define NVS_KEY_SCREEN_SLEEP_S "scrSlpS"          // 屏幕待机息屏时间(秒), 0=常亮
+#define NVS_KEY_UI_PAGE_MASK "uiPgMask"           // 滚轮可见页面位掩码(10-bit)
+#define NVS_KEY_UI_HOME_PAGE "uiHomePg"           // 开机默认主页索引(0..9)
+#define NVS_KEY_UI_PAGE_ORDER "uiPgOrd"           // 页面排列顺序(10字节)
 
 #define APP_TEMP_PRESET_COUNT 3
 #define APP_TEMP_PRESET_MIN_C 0
 #define APP_TEMP_PRESET_MAX_C 300
 #define APP_AUTO_OFF_MAX_MIN 180
+#define APP_SCREEN_SLEEP_MAX_S 3600
+#define APP_UI_PAGE_COUNT 10
+#define APP_UI_PAGE_MASK_ALL ((1U << APP_UI_PAGE_COUNT) - 1U)
+#define APP_UI_DEFAULT_HOME_PAGE 3
 
 // 全局状态结构体
 typedef struct {
@@ -76,6 +84,10 @@ typedef struct {
         uint8_t brightness;     // 屏幕亮度
         uint8_t buzzer_volume;  // 蜂鸣器音量
         uint8_t buzzer_note;    // 蜂鸣器音符
+        uint16_t screen_sleep_s; // 屏幕待机息屏时间(秒), 0=常亮
+        uint16_t ui_page_mask;   // 可见页面位掩码
+        uint8_t ui_home_page;    // 默认主页(0..9)
+        uint8_t ui_page_order[APP_UI_PAGE_COUNT]; // 页面顺序
     } config;
 
     struct {
@@ -125,4 +137,6 @@ void app_state_set_min_voltage(uint8_t min_voltage_v); // 4-20
 void app_state_set_soft_start_time(uint8_t soft_start_time_s); // 0-10
 void app_state_set_auto_off_min(uint16_t minutes);             // 0-180, 0=关闭
 void app_state_set_auto_pd_power(bool enabled);
+void app_state_set_screen_sleep_s(uint16_t seconds);           // 0-3600, 0=常亮
+void app_state_set_ui_pages(uint16_t mask, uint8_t home_page, const uint8_t order[APP_UI_PAGE_COUNT]);
 void app_state_set_data_record_restart(bool restart);

@@ -28,6 +28,7 @@ typedef struct {
     uint16_t last_applied_w;   // 上次自动应用的功率(W)
     char info_text[512];       // 状态信息文本
     SemaphoreHandle_t info_text_mutex;
+    i2c_bus_handle_t i2c_bus;
     void *chip_handle;  // 芯片句柄(husb238或ch32x035)
 } pd_state_t;
 
@@ -95,6 +96,7 @@ void app_pd_init(i2c_bus_handle_t i2c_bus) {
     if (pd_state.info_text_mutex == NULL) {
         pd_state.info_text_mutex = xSemaphoreCreateMutex();
     }
+    pd_state.i2c_bus = i2c_bus;
 
     if (i2c_bus == NULL) {
         ESP_LOGE(TAG, "app_pd_init: i2c_bus is NULL");
@@ -257,6 +259,19 @@ void app_pd_update(void) {
                                (unsigned)det_v,
                                (double)det_ma / 1000.0,
                                (unsigned)((uint32_t)det_v * det_ma / 1000U));
+        }
+    }
+
+    if (pd_state.i2c_bus != NULL) {
+        i2c_master_bus_handle_t ibus = i2c_bus_get_internal_bus_handle(pd_state.i2c_bus);
+        if (ibus != NULL) {
+            app_strbuf_append(&sb, "\nI2C:");
+            for (uint8_t a = 0x08; a <= 0x77; a++) {
+                if (i2c_master_probe(ibus, a, 20) == ESP_OK) {
+                    app_strbuf_appendf(&sb, " 0x%02X", a);
+                }
+            }
+            app_strbuf_append(&sb, "\n");
         }
     }
 

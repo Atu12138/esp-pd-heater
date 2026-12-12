@@ -1,6 +1,7 @@
 #include "app_state.h"
 
 #include <math.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -80,6 +81,12 @@ void app_state_init(void) {
     g_state.config.brightness = 80;
     g_state.config.buzzer_volume = 100;
     g_state.config.buzzer_note = 86;
+    g_state.config.screen_sleep_s = 60;
+    g_state.config.ui_page_mask = APP_UI_PAGE_MASK_ALL;
+    g_state.config.ui_home_page = APP_UI_DEFAULT_HOME_PAGE;
+    for (int i = 0; i < APP_UI_PAGE_COUNT; i++) {
+        g_state.config.ui_page_order[i] = (uint8_t)i;
+    }
 
     // 系统状态初始化
     g_state.system.nvs_need_save = false;
@@ -282,6 +289,59 @@ void app_state_set_auto_pd_power(bool enabled) {
     app_state_unlock();
 }
 
+void app_state_set_screen_sleep_s(uint16_t seconds) {
+    app_state_lock();
+    if (seconds > APP_SCREEN_SLEEP_MAX_S) seconds = APP_SCREEN_SLEEP_MAX_S;
+    bool changed = (g_state.config.screen_sleep_s != seconds);
+    g_state.config.screen_sleep_s = seconds;
+    mark_nvs_dirty_if_changed(changed);
+    app_state_unlock();
+}
+
+static bool is_valid_page_order(const uint8_t order[APP_UI_PAGE_COUNT]) {
+    if (order == NULL) return false;
+    uint16_t seen = 0;
+    for (int i = 0; i < APP_UI_PAGE_COUNT; i++) {
+        if (order[i] >= APP_UI_PAGE_COUNT) return false;
+        uint16_t bit = (uint16_t)(1U << order[i]);
+        if (seen & bit) return false;
+        seen |= bit;
+    }
+    return seen == APP_UI_PAGE_MASK_ALL;
+}
+
+void app_state_set_ui_pages(uint16_t mask, uint8_t home_page, const uint8_t order[APP_UI_PAGE_COUNT]) {
+    mask &= APP_UI_PAGE_MASK_ALL;
+    if (mask == 0) mask = (uint16_t)(1U << APP_UI_DEFAULT_HOME_PAGE);
+
+    uint8_t valid_order[APP_UI_PAGE_COUNT];
+    if (is_valid_page_order(order)) {
+        memcpy(valid_order, order, APP_UI_PAGE_COUNT);
+    } else {
+        for (int i = 0; i < APP_UI_PAGE_COUNT; i++) valid_order[i] = (uint8_t)i;
+    }
+
+    if (home_page >= APP_UI_PAGE_COUNT || !(mask & (1U << home_page))) {
+        home_page = APP_UI_DEFAULT_HOME_PAGE;
+        for (int i = 0; i < APP_UI_PAGE_COUNT; i++) {
+            if (mask & (1U << valid_order[i])) {
+                home_page = valid_order[i];
+                break;
+            }
+        }
+    }
+
+    app_state_lock();
+    bool changed = (g_state.config.ui_page_mask != mask) ||
+                   (g_state.config.ui_home_page != home_page) ||
+                   (memcmp(g_state.config.ui_page_order, valid_order, APP_UI_PAGE_COUNT) != 0);
+    g_state.config.ui_page_mask = mask;
+    g_state.config.ui_home_page = home_page;
+    memcpy(g_state.config.ui_page_order, valid_order, APP_UI_PAGE_COUNT);
+    mark_nvs_dirty_if_changed(changed);
+    app_state_unlock();
+}
+
 void app_state_set_data_record_restart(bool restart) {
     app_state_lock();
     g_state.system.data_record_restart = restart;
@@ -410,6 +470,32 @@ void app_state_load(void) {
             ESP_LOGW(TAG, "NVS_KEY_AUTO_PD_POWER not found, using default value: %d", (int)g_state.heating.auto_pd_power);
         }
 
+        if (nvs_get_u16(nvs_handle, NVS_KEY_SCREEN_SLEEP_S, &value_u16) == ESP_OK) {
+            if (value_u16 <= APP_SCREEN_SLEEP_MAX_S) {
+                g_state.config.screen_sleep_s = value_u16;
+            }
+        } else {
+            ESP_LOGW(TAG, "NVS_KEY_SCREEN_SLEEP_S not found, using default value: %u", (unsigned)g_state.config.screen_sleep_s);
+        }
+
+        if (nvs_get_u16(nvs_handle, NVS_KEY_UI_PAGE_MASK, &value_u16) == ESP_OK) {
+            value_u16 &= APP_UI_PAGE_MASK_ALL;
+            if (value_u16 != 0) {
+                g_state.config.ui_page_mask = value_u16;
+            }
+        }
+        if (nvs_get_u8(nvs_handle, NVS_KEY_UI_HOME_PAGE, &value_u8) == ESP_OK) {
+            if (value_u8 < APP_UI_PAGE_COUNT && (g_state.config.ui_page_mask & (1U << value_u8))) {
+                g_state.config.ui_home_page = value_u8;
+            }
+        }
+        uint8_t ord_buf[APP_UI_PAGE_COUNT] = {0};
+        size_t ord_len = sizeof(ord_buf);
+        if (nvs_get_blob(nvs_handle, NVS_KEY_UI_PAGE_ORDER, ord_buf, &ord_len) == ESP_OK &&
+            ord_len == APP_UI_PAGE_COUNT && is_valid_page_order(ord_buf)) {
+            memcpy(g_state.config.ui_page_order, ord_buf, APP_UI_PAGE_COUNT);
+        }
+
         static const char *const k_preset_keys[APP_TEMP_PRESET_COUNT] = {
             NVS_KEY_PRESET_TEMP_0,
             NVS_KEY_PRESET_TEMP_1,
@@ -465,6 +551,11 @@ void app_state_save(void) {
     uint8_t soft_start_time_s = g_state.heating.soft_start_time_s;
     uint16_t auto_off_min = g_state.heating.auto_off_min;
     uint8_t auto_pd_power = g_state.heating.auto_pd_power ? 1 : 0;
+    uint16_t screen_sleep_s = g_state.config.screen_sleep_s;
+    uint16_t ui_page_mask = g_state.config.ui_page_mask;
+    uint8_t ui_home_page = g_state.config.ui_home_page;
+    uint8_t ui_page_order[APP_UI_PAGE_COUNT];
+    memcpy(ui_page_order, g_state.config.ui_page_order, APP_UI_PAGE_COUNT);
     uint16_t temp_presets[APP_TEMP_PRESET_COUNT];
     for (int i = 0; i < APP_TEMP_PRESET_COUNT; i++) {
         temp_presets[i] = g_state.temp.presets[i];
@@ -495,6 +586,10 @@ void app_state_save(void) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SOFT_START_TIME, soft_start_time_s));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_HEAT_TIMER_MIN, auto_off_min));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_AUTO_PD_POWER, auto_pd_power));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_SCREEN_SLEEP_S, screen_sleep_s));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_UI_PAGE_MASK, ui_page_mask));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_UI_HOME_PAGE, ui_home_page));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_blob(nvs_handle, NVS_KEY_UI_PAGE_ORDER, ui_page_order, APP_UI_PAGE_COUNT));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_0, temp_presets[0]));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_1, temp_presets[1]));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_PRESET_TEMP_2, temp_presets[2]));
