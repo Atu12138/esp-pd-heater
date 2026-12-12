@@ -65,6 +65,32 @@
 
 ---
 
+## PD 芯片（CH32X035）配套固件与烧录说明
+
+如果使用 **CH32X035F8U6** 作为 PD 诱骗芯片，但网页显示 `PD 报文: 未识别`（可通过 `http://<设备IP>/api/pd_info` 查看 I2C 总线扫描是否出现 `0x33`），说明板载 CH32 里刷的是未开启 I2C 电流上报的旧版诱骗固件。
+
+本仓库已附带验证通过的 CH32X035 配套固件：[firmware/ch32x035_pd_i2c.bin](firmware/ch32x035_pd_i2c.bin)（支持 PPS / SPR AVS / EPR AVS，开启 I2C 从机地址 `0x33`）：
+
+- `0x00`：读取当前协商电压（单位 `V`）
+- `0x01`：写入目标请求电压档位
+- `0x0F`：设备 ID（返回 `0x35`）
+- `0x10` / `0x11`：读取当前档位最大电流（`current_ma = lo | (hi << 8)`，单位 `mA`）
+
+### USB 直刷 CH32X035 方法（无需下载器）
+
+> ⚠️ 注意：`ch32x035_pd_i2c.bin` 是 **CH32X035 芯片的固件**，切勿上传到 ESP32 的网页 OTA！
+
+1. **方式一（WCH 官方工具）**：打开 `WCHISPTool`，选 `CH32X035` 系列 → `USB` 下载 → 选择 `firmware/ch32x035_pd_i2c.bin` → 勾选“设备接入自动下载”；**按住 CH32 旁边小按键**插上电脑 USB 线即可自动刷写。
+2. **方式二（命令行 `wchisp`）**：用 Zadig 给 CH32 下载设备（USB ID `1A86:55E0` 或 `4348:55E0`）绑定 `WinUSB` 驱动后执行：
+   ```sh
+   # 若原芯片开启了读保护（RDPR Protected），先执行一次解除保护，再重插进入下载模式
+   wchisp config unprotect
+   # 刷入 CH32X035 PD 固件并自动校验重启
+   wchisp flash firmware/ch32x035_pd_i2c.bin
+   ```
+
+---
+
 ## Wi-Fi 配网与使用流程
 
 1. **首次配网（AP 模式）**：
