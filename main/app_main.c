@@ -50,6 +50,7 @@ void app_main(void) {
     ESP_LOGI(TAG, "LCD variant=%s locked=%d", app_lcd_variant_to_str(lcd_variant), (int)lcd_locked);
 
     // Display + LVGL
+    app_service_wifi_web_start();
     bsp_display_start();
     app_lvgl_display();
 

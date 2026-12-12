@@ -15,6 +15,7 @@ set(SRC_DIRS
     "services/reflow"
     "services/temp_control"
     "services/usb_pd"
+    "services/wifi_web"
     "ui_app"
     "utils"
     # Generated UI sources (SquareLine/LVGL)
@@ -39,6 +40,7 @@ idf_component_register(
         "services/power_meter"
         "services/temp_control"
         "services/usb_pd"
+    "services/wifi_web"
         "ui_app"
         "utils"
         "ui"

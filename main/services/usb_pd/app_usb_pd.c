@@ -6,6 +6,7 @@
 #include "Adafruit_HUSB238.h"
 #include "app_strbuf.h"
 #include "app_state.h"
+#include "wifi_web_service.h"
 #include "ch32x035_pd.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -81,6 +82,9 @@ void app_pd_update(void) {
     if (desc != NULL && desc->version[0] != '\0') {
         app_strbuf_appendf(&sb, "FW: %s\n", desc->version);
     }
+    char wifi_str[64];
+    app_wifi_get_status_str(wifi_str, sizeof(wifi_str));
+    app_strbuf_appendf(&sb, "WIFI: %s\n", wifi_str);
 
     // 临时加个 DEBUG 调试信息
     app_strbuf_appendf(&sb, "CHIP TEMP: %.2f°C\nHEAT TEMP: %.2f°C\nTILT ANGLE: %.2f°\n",

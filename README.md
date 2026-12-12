@@ -1,64 +1,98 @@
-# esp-pd-heater（记忆温度槽修改版）
+# esp-pd-heater（Wi-Fi 网页控制台 + 无线 OTA + 3 槽记忆温度版）
 
 基于 [0wQ/esp-pd-heater](https://github.com/0wQ/esp-pd-heater) 二次开发，原硬件开源地址：[立创开源硬件平台 - PD3.2 加热台 / 暖手宝 ESP-PD-HEATER](https://oshwhub.com/azunya/esp-pd-heater)。
 
-## 本分支新增功能：3 槽记忆温度（M1 / M2 / M3）
-
-在默认主界面右侧紧邻位置新增了 **记忆温度预设页**，开机往右拨 1 格即可进入：
-
-- **默认预设**：`M1 = 100℃`、`M2 = 200℃`、`M3 = 250℃`（支持自定义并保存在 NVS，断电不丢失）。
-- **一键切换并加热**：左右拨动选中槽位，**短按**立即将恒温目标温度切换为该槽位温度并自动开启加热（保留欠压拦截保护）。
-- **自定义记忆温度**：选中槽位后**长按**进入橙色编辑态（`EDIT M1/M2/M3`），左右拨动调温（`0~300℃`，支持快拨加速），**短按**保存写入 NVS，**长按**取消修改。
+> **分支说明**：
+> - `main` 分支：纯净离线版（仅含 3 组记忆温度槽，无需改动任何硬件，适合未焊天线的板子）。
+> - `wifi-ota` 分支（当前）：在 3 组记忆温度槽基础上，新增 **Wi-Fi 配网 + 网页控制台 + 无线 OTA 固件升级**（需要补齐下方 3 颗射频元件）。
 
 ---
 
-## 使用 ESP Flash Download Tool 烧录
+## 页面效果预览
 
-本项目目标芯片为 `ESP32-C3`，`ESP Flash Download Tool` 可从乐鑫官方页面下载：
+<p align="center">
+  <img src="docs/web_console.jpg" alt="Wi-Fi 网页控制台界面" width="380" />
+</p>
 
-- https://docs.espressif.com/projects/esp-test-tools/zh_CN/latest/esp32/production_stage/tools/flash_download_tool.html
+---
 
-### 方法一：单文件烧录
+## 本分支新增功能
 
-烧录打包后的单文件合并镜像：
+### 1. 3 槽记忆温度（M1 / M2 / M3）
+- 默认预设：`M1 = 100℃`、`M2 = 200℃`、`M3 = 250℃`（持久化保存于 NVS，断电不丢失）。
+- **机身操作**：开机往右拨 1 格进入记忆页；短按立即切换目标温度并开启加热（保留欠压拦截保护）；长按进入橙色编辑态（`EDIT M1/M2/M3`），旋钮调温（`0~300℃`），短按保存、长按取消。
+- **网页同步**：网页端与机身端数据实时双向同步，在网页上点击 `M1/M2/M3` 可直接切换并启动加热，也可直接修改并保存 3 组温度。
 
-1. 打开 `ESP Flash Download Tool`
-2. 选择 `ChipType = ESP32-C3`、`WorkMode = Develop`、`LoadMode = UART`
-3. 添加 `merged-firmware.bin`，地址填 `0x0`
-4. 设置 `SPI SPEED = 80MHz`、`SPI MODE = DIO`、`FLASH SIZE = 4MB`
-5. 选择正确的 `COM` 口和波特率，点击 `START`
+### 2. Wi-Fi 网页控制台（AP + STA 双模式）
+- 实时显示当前温度、目标温度、运行状态、PD 供电电压、电流与实时功率。
+- 支持网页端一键 **开启加热 / 停止加热**。
+- 支持在线修改并保存：**目标温度**、**最大功率 (W)**、**采样电阻 (mR)**、**PID 参数 (KP / KI / KD)**。
+- 在加热台信息页（Info 页）新增 `WIFI:` 状态栏，连接成功后直接显示设备局域网 IP。
 
-### 方法二：多文件烧录（保留 NVS 参数）
+### 3. 无线 OTA 固件升级
+- 已启用 4MB **双 OTA 分区表**（[partitions.csv](partitions.csv)，`ota_0` 与 `ota_1` 各 `0x1D0000` ≈ 1.81MB，独立保留 `nvs` 分区）。
+- 打开网页控制台拉到底部的 **固件更新 (OTA)** 区域，选择编译生成的应用固件 `esp-pd-heater.bin` 点击上传即可无线刷写，刷完自动重启切换至新分区，**以后更新固件无需拆壳接串口**。
+- 升级过程保留所有 NVS 配置（Wi-Fi 账号密码、记忆温度槽、PID、采样电阻、LCD 型号锁定均不丢失）。
 
-按 `dist/flash_project_args` 中列出的地址烧录各个文件：
+> ⚠️ **注意**：网页 OTA 请上传单个 App 固件（如 `build/esp-pd-heater.bin`），**不要**上传 `merged-firmware.bin`。
 
-```text
---flash_mode dio --flash_freq 80m --flash_size 4MB
+---
+
+## ⚠️ 硬件要求：开启 Wi-Fi 必须补齐的元件清单
+
+原版开源 PCB（以及常见的 0603 改版 PCB）默认未焊接 Wi-Fi 天线与射频匹配元件（部分板子 `R1` 仅焊了一颗 `0Ω` 电阻、`R2` 空焊）。如果不补齐射频匹配电路，ESP32-C3 的 2.4GHz 发射会严重失配，表现为**能扫描到周边信号但手机搜不到热点、无法连接路由器**。
+
+只需补齐以下 **3 颗射频元件**（均无正负极，成本约 1 元）即可正常稳定使用 Wi-Fi：
+
+| 元件 | 规格 / 型号 | 封装 | 极性 | 改 0603 版位号 | 原版 PD3.2 位号 | 说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **2.4G 陶瓷天线** | `OA-C07`（单极小尺寸） | 贴片 3.2×1.6mm | 无 | `ANT1` | `ANT1` | 补焊至天线焊盘 |
+| **高频电感** | `2.0nH`（叠层高频电感） | `0402` | 无 | `R1` | `R36` | 若原焊盘有 `0Ω` 电阻需先拆掉再替换 |
+| **高频匹配电容** | `1.8pF`（50V C0G/NP0） | `0402` | 无 | `R2` | `R37` | 串联电感后对地匹配电容，原板为空焊 |
+
+### 实板焊接位置参考（以 0603 改版为例）
+
+<p align="center">
+  <img src="docs/rf_mod_guide.png" alt="射频匹配元件与天线焊接位置标注" width="520" />
+</p>
+
+> **说明**：图中的 `X1`（40MHz 晶振）与 `C8/C9` 负载电容一般**无需更换**，实测仅补齐上述 `R1 (2.0nH)`、`R2 (1.8pF)` 和 `ANT1 (OA-C07)` 即可稳定直连家庭 2.4GHz 路由器并流畅打开网页控制台与无线 OTA。
+
+---
+
+## Wi-Fi 配网与使用流程
+
+1. **首次配网（AP 模式）**：
+   - 未保存过 Wi-Fi 或连接超时后，加热台会自动开启热点：
+     - 热点名称（SSID）：`ESP-PD-Heater`
+     - 热点密码：`12345678`
+   - 手机或电脑连接该热点后，浏览器访问 `http://192.168.4.1`。
+2. **连接家庭路由器（STA 模式）**：
+   - 在网页底部的 **Wi-Fi 配网 (2.4GHz)** 输入路由器名称与密码（**仅支持 2.4GHz 频段**，不支持 5GHz），点击 **保存 Wi-Fi 并重启连接**。
+   - 重启后在加热台 Info 页面查看 `WIFI:` 显示的 IP 地址（例如 `192.168.31.93`），在同局域网浏览器中直接打开 `http://<设备IP>` 即可控制与无线 OTA。
+
+---
+
+## 编译与首次烧录
+
+开发环境：`ESP-IDF v5.5.x`（目标芯片 `esp32c3`）。
+
+```sh
+idf.py set-target esp32c3
+idf.py build
 ```
 
-将 `flash_project_args` 后续每一行的 `地址 + 文件名` 填入 `Download Path Config` 并勾选，其余参数同上，点击 `START`。
+### 首次从原版固件切换至 Wi-Fi OTA 版
 
----
-
-## 使用 esptool 烧录
-
-安装：
+由于分区表变更为双 OTA 布局（[partitions.csv](partitions.csv)），**首次烧录必须通过串口更新分区表**（之后每次更新即可直接走网页无线 OTA）：
 
 ```sh
 python -m pip install --upgrade esptool
-```
-
-方法一：使用参数文件（保留 NVS）
-
-```sh
+# 在项目 build 目录下执行（自动保留 NVS，不会擦除已有校准参数）
 python -m esptool --chip esp32c3 --port COM5 --baud 460800 write_flash -z @flash_project_args
 ```
 
-方法二：烧录合并镜像
-
-```sh
-python -m esptool --chip esp32c3 --port COM5 --baud 460800 write_flash -z 0x0 merged-firmware.bin
-```
+> 烧录方法同原版：按住滚轮中键（`BOOT` / `GPIO9`）再插电或按复位进入下载模式。
 
 ---
 
