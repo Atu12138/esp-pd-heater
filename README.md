@@ -2,6 +2,10 @@
 
 基于 [0wQ/esp-pd-heater](https://github.com/0wQ/esp-pd-heater) 二次开发，原硬件开源地址：[立创开源硬件平台 - PD3.2 加热台 / 暖手宝 ESP-PD-HEATER](https://oshwhub.com/azunya/esp-pd-heater)。
 
+> **分支选择**：
+> - `main`（当前）：**纯净离线版**（仅新增 3 组记忆温度槽，无需改动硬件，适合原板未焊天线的机器）。
+> - [`wifi-ota`](https://github.com/Atu12138/esp-pd-heater/tree/wifi-ota)：**Wi-Fi 网页控制台 + 无线 OTA 固件升级版**（包含 3 组记忆温度槽 + 手机/电脑网页控制 + 无线 OTA 升级，需补焊 3 颗射频元件，分支内附完整元件清单、焊接标注图与网页截图）。
+
 ## 本分支新增功能：3 槽记忆温度（M1 / M2 / M3）
 
 在默认主界面右侧紧邻位置新增了 **记忆温度预设页**，开机往右拨 1 格即可进入：
