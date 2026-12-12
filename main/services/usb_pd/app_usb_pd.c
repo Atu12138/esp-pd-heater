@@ -57,7 +57,14 @@ static uint16_t husb238_curr_to_ma(HUSB238_CurrentSetting c) {
     return ((unsigned)c < 16U) ? k_ma[(unsigned)c] : 0;
 }
 
-static void pd_apply_detected_contract(uint8_t volt_v, uint16_t curr_ma, bool auto_pd_power) {
+static uint8_t pd_power_with_margin(uint16_t raw_power_w) {
+    // 自动降低 5W 余量，避免瞬态超功率触发适配器过流保护重启（最低保底 5W）
+    uint16_t limit_w = (raw_power_w > 10U) ? (raw_power_w - 5U) : 5U;
+    if (limit_w > 200U) limit_w = 200U;
+    return (uint8_t)limit_w;
+}
+
+static void pd_apply_detected_contract(uint8_t volt_v, uint16_t curr_ma, bool auto_pd_power, uint16_t saved_last_pd_w) {
     uint16_t power_w = 0;
     if (volt_v >= 5 && curr_ma >= 500 && curr_ma <= 10000) {
         uint32_t w = ((uint32_t)volt_v * (uint32_t)curr_ma) / 1000U;
@@ -80,13 +87,19 @@ static void pd_apply_detected_contract(uint8_t volt_v, uint16_t curr_ma, bool au
         pd_state.detected_power_w = power_w;
     }
 
-    if (auto_pd_power && power_w >= 5 && power_w != pd_state.last_applied_w) {
+    // 仅当接入了不同功率的新适配器（标称功率与上次记录不同）时，自动按 (标称功率 - 5W) 覆盖最大功率；
+    // 同一适配器下允许用户手动覆盖，不反复改回。
+    if (auto_pd_power && power_w >= 5 && power_w != saved_last_pd_w && power_w != pd_state.last_applied_w) {
         pd_state.last_applied_w = power_w;
+        uint8_t limit_w = pd_power_with_margin(power_w);
+        app_state_set_last_pd_power_w(power_w);
         app_event_t ev = {.type = APP_EVENT_SET_SUPPLY_MAX_POWER};
-        ev.value.u8 = (uint8_t)power_w;
+        ev.value.u8 = limit_w;
         (void)app_events_post(&ev, 0);
-        ESP_LOGI(TAG, "Auto PD power applied: %uV %.2fA -> %uW",
-                 (unsigned)volt_v, (double)curr_ma / 1000.0, (unsigned)power_w);
+        ESP_LOGI(TAG, "Auto PD power applied: %uV %.2fA (%uW) -> limit %uW",
+                 (unsigned)volt_v, (double)curr_ma / 1000.0, (unsigned)power_w, (unsigned)limit_w);
+    } else if (power_w >= 5 && pd_state.last_applied_w == 0) {
+        pd_state.last_applied_w = power_w;
     } else if (power_w == 0) {
         pd_state.last_applied_w = 0;
     }
@@ -210,7 +223,7 @@ void app_pd_update(void) {
                 det_v = pdo_max_v;
                 det_ma = pdo_max_ma;
             }
-            pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
+            pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power, st.heating.last_pd_power_w);
             if (det_v >= 5 && det_ma >= 500) {
                 app_strbuf_appendf(&sb, "AUTO PD: %uV %.2fA (%uW)\n",
                                    (unsigned)det_v, (double)det_ma / 1000.0,
@@ -232,7 +245,7 @@ void app_pd_update(void) {
             husb238_get_pd_response(husb238, &pd_response);
             app_strbuf_append(&sb, get_pd_response_string(pd_response));
         } else {
-            pd_apply_detected_contract(0, 0, st.heating.auto_pd_power);
+            pd_apply_detected_contract(0, 0, st.heating.auto_pd_power, st.heating.last_pd_power_w);
         }
 
     } else {
@@ -253,7 +266,7 @@ void app_pd_update(void) {
                 det_ma = reg_ma;
             }
         }
-        pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power);
+        pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power, st.heating.last_pd_power_w);
         if (det_v >= 5 && det_ma >= 500) {
             app_strbuf_appendf(&sb, "PD SRC: %uV - %.2fA (%uW)\n",
                                (unsigned)det_v,
@@ -379,8 +392,9 @@ void app_pd_reapply_auto_power(void) {
     uint16_t w = 0;
     if (app_pd_get_contract(&v, &ma, &w) && w >= 5) {
         pd_state.last_applied_w = w;
+        app_state_set_last_pd_power_w(w);
         app_event_t ev = {.type = APP_EVENT_SET_SUPPLY_MAX_POWER};
-        ev.value.u8 = (uint8_t)w;
+        ev.value.u8 = pd_power_with_margin(w);
         (void)app_events_post(&ev, 0);
     }
 }

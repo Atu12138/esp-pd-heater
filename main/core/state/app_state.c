@@ -56,6 +56,7 @@ void app_state_init(void) {
     g_state.heating.soft_start_time_s = 3;
     g_state.heating.auto_off_min = 0;
     g_state.heating.auto_pd_power = true;
+    g_state.heating.last_pd_power_w = 0;
 
     // 温度相关初始化
     g_state.temp.pt1000 = -99.0f;
@@ -289,6 +290,14 @@ void app_state_set_auto_pd_power(bool enabled) {
     app_state_unlock();
 }
 
+void app_state_set_last_pd_power_w(uint16_t power_w) {
+    app_state_lock();
+    bool changed = (g_state.heating.last_pd_power_w != power_w);
+    g_state.heating.last_pd_power_w = power_w;
+    mark_nvs_dirty_if_changed(changed);
+    app_state_unlock();
+}
+
 void app_state_set_screen_sleep_s(uint16_t seconds) {
     app_state_lock();
     if (seconds > APP_SCREEN_SLEEP_MAX_S) seconds = APP_SCREEN_SLEEP_MAX_S;
@@ -470,6 +479,10 @@ void app_state_load(void) {
             ESP_LOGW(TAG, "NVS_KEY_AUTO_PD_POWER not found, using default value: %d", (int)g_state.heating.auto_pd_power);
         }
 
+        if (nvs_get_u16(nvs_handle, NVS_KEY_LAST_PD_POWER, &value_u16) == ESP_OK) {
+            g_state.heating.last_pd_power_w = value_u16;
+        }
+
         if (nvs_get_u16(nvs_handle, NVS_KEY_SCREEN_SLEEP_S, &value_u16) == ESP_OK) {
             if (value_u16 <= APP_SCREEN_SLEEP_MAX_S) {
                 g_state.config.screen_sleep_s = value_u16;
@@ -551,6 +564,7 @@ void app_state_save(void) {
     uint8_t soft_start_time_s = g_state.heating.soft_start_time_s;
     uint16_t auto_off_min = g_state.heating.auto_off_min;
     uint8_t auto_pd_power = g_state.heating.auto_pd_power ? 1 : 0;
+    uint16_t last_pd_power_w = g_state.heating.last_pd_power_w;
     uint16_t screen_sleep_s = g_state.config.screen_sleep_s;
     uint16_t ui_page_mask = g_state.config.ui_page_mask;
     uint8_t ui_home_page = g_state.config.ui_home_page;
@@ -586,6 +600,7 @@ void app_state_save(void) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_SOFT_START_TIME, soft_start_time_s));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_HEAT_TIMER_MIN, auto_off_min));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_AUTO_PD_POWER, auto_pd_power));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_LAST_PD_POWER, last_pd_power_w));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_SCREEN_SLEEP_S, screen_sleep_s));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(nvs_handle, NVS_KEY_UI_PAGE_MASK, ui_page_mask));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(nvs_handle, NVS_KEY_UI_HOME_PAGE, ui_home_page));
