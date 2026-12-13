@@ -49,7 +49,10 @@ static char s_lock_pin[5] = WIFI_DEFAULT_PIN;
 static bool s_lock_enabled = true;
 static int s_sta_retry = 0;
 static int s_last_disc_reason = 0;
-static bool s_ap_fallback_active = false;
+static volatile bool s_sta_got_ip = false;
+static volatile bool s_ap_fallback_active = false;
+static volatile bool s_ap_fallback_pending = false;
+static bool s_scan_in_progress = false;
 static httpd_handle_t s_httpd = NULL;
 
 static void set_wifi_status(const char *status) {
@@ -80,34 +83,68 @@ static void web_beep_start(void) {
     beep(st.config.buzzer_note, calculate_buzzer_volume(vol), 0.08, 0.06, 2);
 }
 
-static void wifi_diag_scan_task(void *arg) {
+static void start_ap_fallback_now(void) {
+    if (s_ap_fallback_active) return;
+    s_ap_fallback_active = true;
+
+    (void)esp_wifi_disconnect();
+    (void)esp_wifi_stop();
+
+    wifi_config_t ap_cfg = {0};
+    snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), "%s", WIFI_AP_SSID);
+    ap_cfg.ap.ssid_len = (uint8_t)strlen(WIFI_AP_SSID);
+    snprintf((char *)ap_cfg.ap.password, sizeof(ap_cfg.ap.password), "%s", WIFI_AP_PASS);
+    ap_cfg.ap.channel = 6;
+    ap_cfg.ap.max_connection = 4;
+    ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap_cfg.ap.ssid_hidden = 0;
+    ap_cfg.ap.beacon_interval = 100;
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+    if (err == ESP_OK) err = esp_wifi_start();
+    if (err != ESP_OK) {
+        char ebuf[48];
+        snprintf(ebuf, sizeof(ebuf), "AP ERR %s", esp_err_to_name(err));
+        set_wifi_status(ebuf);
+        return;
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(40));
+    if (s_last_disc_reason == WIFI_REASON_AUTH_FAIL ||
+        s_last_disc_reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+        s_last_disc_reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+        s_last_disc_reason == WIFI_REASON_MIC_FAILURE) {
+        set_wifi_status("AP 192.168.4.1 (PWD ERR)");
+    } else {
+        set_wifi_status("AP 192.168.4.1");
+    }
+}
+
+static void wifi_ap_fallback_task(void *arg) {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    wifi_scan_config_t sc = {0};
-    sc.show_hidden = false;
-    if (esp_wifi_scan_start(&sc, true) == ESP_OK) {
-        uint16_t ap_num = 0;
-        esp_wifi_scan_get_ap_num(&ap_num);
-        int8_t best_rssi = -127;
-        if (ap_num > 0) {
-            uint16_t fetch = ap_num > 10 ? 10 : ap_num;
-            wifi_ap_record_t *recs = calloc(fetch, sizeof(wifi_ap_record_t));
-            if (recs) {
-                if (esp_wifi_scan_get_ap_records(&fetch, recs) == ESP_OK) {
-                    for (uint16_t i = 0; i < fetch; i++) {
-                        if (recs[i].rssi > best_rssi) best_rssi = recs[i].rssi;
-                    }
-                }
-                free(recs);
-            }
+    start_ap_fallback_now();
+    vTaskDelete(NULL);
+}
+
+static void trigger_ap_fallback(void) {
+    if (s_ap_fallback_active || s_ap_fallback_pending) return;
+    s_ap_fallback_pending = true;
+    xTaskCreate(wifi_ap_fallback_task, "wifi_ap_fb", 3072, NULL, 5, NULL);
+}
+
+static void wifi_sta_watchdog_task(void *arg) {
+    (void)arg;
+    // 最多等待 12 秒，未连上路由器（无论密码错误、找不到网络还是 DHCP 超时）一律自动切回 AP 模式
+    for (int i = 0; i < 24; i++) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (s_sta_got_ip || s_ap_fallback_active || s_ap_fallback_pending) {
+            vTaskDelete(NULL);
+            return;
         }
-        char next[64];
-        if (ap_num > 0) {
-            snprintf(next, sizeof(next), "AP R:%d S:%u %ddB", s_last_disc_reason, (unsigned)ap_num, (int)best_rssi);
-        } else {
-            snprintf(next, sizeof(next), "AP R:%d S:0", s_last_disc_reason);
-        }
-        set_wifi_status(next);
+    }
+    if (!s_sta_got_ip) {
+        trigger_ap_fallback();
     }
     vTaskDelete(NULL);
 }
@@ -188,58 +225,39 @@ static void delayed_restart_task(void *arg) {
     esp_restart();
 }
 
-static void start_ap_fallback(void) {
-    if (s_ap_fallback_active) return;
-    s_ap_fallback_active = true;
-
-    wifi_config_t ap_cfg = {0};
-    snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), "%s", WIFI_AP_SSID);
-    ap_cfg.ap.ssid_len = (uint8_t)strlen(WIFI_AP_SSID);
-    snprintf((char *)ap_cfg.ap.password, sizeof(ap_cfg.ap.password), "%s", WIFI_AP_PASS);
-    ap_cfg.ap.channel = 6;
-    ap_cfg.ap.max_connection = 4;
-    ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    ap_cfg.ap.ssid_hidden = 0;
-    ap_cfg.ap.beacon_interval = 100;
-
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
-    if (err == ESP_OK) err = esp_wifi_start();
-    if (err != ESP_OK) {
-        char ebuf[48];
-        snprintf(ebuf, sizeof(ebuf), "AP ERR %s", esp_err_to_name(err));
-        set_wifi_status(ebuf);
-        return;
-    }
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(40));
-    set_wifi_status("AP 192.168.4.1");
-    xTaskCreate(wifi_diag_scan_task, "wifi_scan", 3072, NULL, 4, NULL);
-}
-
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
     (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        set_wifi_status("STA...");
-        esp_wifi_connect();
+        if (!s_ap_fallback_active && !s_ap_fallback_pending && s_sta_ssid[0] != '\0') {
+            set_wifi_status("STA...");
+            esp_wifi_connect();
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *dis = (wifi_event_sta_disconnected_t *)event_data;
         const int reason = dis ? (int)dis->reason : 0;
         s_last_disc_reason = reason;
-        if (!s_ap_fallback_active) {
-            if (s_sta_retry < WIFI_STA_MAX_RETRY) {
+        s_sta_got_ip = false;
+        if (!s_ap_fallback_active && !s_ap_fallback_pending && !s_scan_in_progress) {
+            const bool auth_err = (reason == WIFI_REASON_AUTH_FAIL ||
+                                   reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                                   reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+                                   reason == WIFI_REASON_MIC_FAILURE);
+            const int max_retry = auth_err ? 3 : WIFI_STA_MAX_RETRY;
+            if (s_sta_retry < max_retry) {
                 s_sta_retry++;
                 char rbuf[48];
-                snprintf(rbuf, sizeof(rbuf), "STA R:%d %d/%d", reason, s_sta_retry, WIFI_STA_MAX_RETRY);
+                snprintf(rbuf, sizeof(rbuf), "STA R:%d %d/%d", reason, s_sta_retry, max_retry);
                 set_wifi_status(rbuf);
                 esp_wifi_connect();
             } else {
-                start_ap_fallback();
+                trigger_ap_fallback();
             }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        s_sta_got_ip = true;
         s_sta_retry = 0;
+        s_last_disc_reason = 0;
         char buf[48];
         snprintf(buf, sizeof(buf), IPSTR, IP2STR(&event->ip_info.ip));
         set_wifi_status(buf);
@@ -342,6 +360,9 @@ static const char INDEX_HTML[] =
     ".pg-item input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#1ad1b2;flex-shrink:0}"
     ".pg-name{flex:1;font-size:13px;color:#eee}.pg-btn{padding:4px 8px;font-size:12px;background:#333}"
     ".pg-btn.hm{background:#148f77;color:#fff}"
+    ".wf-list{max-height:170px;overflow-y:auto;margin-top:6px;display:flex;flex-direction:column;gap:5px}"
+    ".wf-item{display:flex;justify-content:space-between;align-items:center;background:#252525;border:1px solid #383838;border-radius:7px;padding:7px 10px;cursor:pointer;font-size:13px}"
+    ".wf-item:active{background:#145a4f;border-color:#1ad1b2}"
     "</style></head><body>"
     "<div id='lock_ov'><div class='lk-box'><div style='font-size:18px;font-weight:700;color:#88c0d0'>🔒 页面已锁定</div>"
     "<div style='font-size:12px;color:#888;margin-top:4px'>请输入 4 位数字密码（默认 1234）</div>"
@@ -380,8 +401,10 @@ static const char INDEX_HTML[] =
     "<div class='card'><h2>页面锁（4位数字密码）<span id='lk_st' style='font-size:12px;color:#aaa'>--</span></h2>"
     "<div class='row'><input id='new_pin' type='password' inputmode='numeric' maxlength='4' placeholder='新 4 位数字密码（留空则不改）'>"
     "<button onclick='saveLock(1)'>启用/改密</button><button class='btn-off' onclick='saveLock(0)'>关闭锁</button></div></div>"
-    "<div class='card'><h2>Wi-Fi 配网（2.4GHz）</h2><div style='font-size:12px;color:#888;margin-bottom:6px'>当前: <span id='wf'>--</span></div>"
-    "<div class='row'><input id='ssid' placeholder='Wi-Fi 名称 (2.4G)'><input id='pass' type='password' placeholder='Wi-Fi 密码'></div>"
+    "<div class='card'><h2>Wi-Fi 配网（2.4GHz）<button id='btn_scan' class='btn-lk' onclick='scanWifi()'>🔍 扫描附近 Wi-Fi</button></h2>"
+    "<div style='font-size:12px;color:#888;margin-bottom:6px'>当前: <span id='wf'>--</span>（密码错误将自动退回 AP 热点 192.168.4.1）</div>"
+    "<div id='wf_list' class='wf-list'></div>"
+    "<div class='row'><input id='ssid' placeholder='点击上方搜索结果或手动输入 Wi-Fi 名称'><input id='pass' type='password' placeholder='Wi-Fi 密码'></div>"
     "<div class='row'><button style='width:100%' onclick='saveWifi()'>保存 Wi-Fi 并重启连接</button></div></div>"
     "<div class='card'><h2>无线 OTA 升级</h2>"
     "<div class='row'><input id='ota_f' type='file' accept='.bin'><button onclick='doOta()'>上传升级</button></div>"
@@ -452,6 +475,15 @@ static const char INDEX_HTML[] =
     "let u='/api/lock/set?enabled='+en+(np?'&new_pin='+np:'');"
     "if(await post(u)){if(np){curPin=np;sessionStorage.setItem('esp_pin',curPin);document.getElementById('new_pin').value='';}"
     "alert(en?(np?'页面锁已启用并更新密码':'页面锁已启用'):'页面锁已关闭');}}"
+    "async function scanWifi(){let b=document.getElementById('btn_scan'),l=document.getElementById('wf_list');"
+    "b.disabled=true;b.innerText='扫描中...';l.innerHTML='<div style=\"font-size:12px;color:#888\">正在扫描附近 2.4GHz Wi-Fi...</div>';"
+    "try{let r=await fetch('/api/wifi/scan');let a=await r.json();if(!a.length){l.innerHTML='<div style=\"font-size:12px;color:#888\">未发现附近 2.4GHz Wi-Fi</div>';}"
+    "else{l.innerHTML='';a.forEach(x=>{let d=document.createElement('div');d.className='wf-item';"
+    "d.innerHTML='<span>'+(x.auth?'🔒 ':'')+'</span><span style=\"color:#88c0d0;font-size:12px\">'+x.rssi+'dBm</span>';"
+    "d.firstChild.appendChild(document.createTextNode(x.ssid));"
+    "d.onclick=()=>{document.getElementById('ssid').value=x.ssid;document.getElementById('pass').focus();};l.appendChild(d);});}}"
+    "catch(e){l.innerHTML='<div style=\"font-size:12px;color:#e74c3c\">扫描失败，请重试</div>';}"
+    "b.disabled=false;b.innerText='🔍 扫描附近 Wi-Fi';}"
     "async function saveWifi(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);"
     "if(!s){alert('请输入 Wi-Fi 名称');return;}if(await post('/api/wifi?ssid='+s+'&pass='+p))alert('已保存，设备正在重启连接...');}"
     "function doOta(){let f=document.getElementById('ota_f').files[0];if(!f){alert('请先选择 .bin 固件文件');return;}"
@@ -774,6 +806,90 @@ static esp_err_t ui_pages_post_handler(httpd_req_t *req) {
     return httpd_resp_sendstr(req, "OK");
 }
 
+static esp_err_t wifi_scan_get_handler(httpd_req_t *req) {
+    s_scan_in_progress = true;
+    wifi_scan_config_t sc = {0};
+    sc.show_hidden = false;
+    esp_err_t err = esp_wifi_scan_start(&sc, true);
+    s_scan_in_progress = false;
+
+    if (err != ESP_OK) {
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "[]");
+    }
+
+    uint16_t ap_num = 0;
+    esp_wifi_scan_get_ap_num(&ap_num);
+    if (ap_num == 0) {
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "[]");
+    }
+    if (ap_num > 20) ap_num = 20;
+
+    wifi_ap_record_t *recs = calloc(ap_num, sizeof(wifi_ap_record_t));
+    if (recs == NULL) {
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "[]");
+    }
+    if (esp_wifi_scan_get_ap_records(&ap_num, recs) != ESP_OK) {
+        free(recs);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "[]");
+    }
+
+    // Sort strongest RSSI first
+    for (uint16_t i = 0; i < ap_num; i++) {
+        for (uint16_t j = i + 1; j < ap_num; j++) {
+            if (recs[j].rssi > recs[i].rssi) {
+                wifi_ap_record_t tmp = recs[i];
+                recs[i] = recs[j];
+                recs[j] = tmp;
+            }
+        }
+    }
+
+    char *json = malloc(2048);
+    if (json == NULL) {
+        free(recs);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "[]");
+    }
+    size_t pos = 0;
+    json[pos++] = '[';
+    int emitted = 0;
+    for (uint16_t i = 0; i < ap_num && emitted < 15 && pos + 96 < 2048; i++) {
+        const char *ssid = (const char *)recs[i].ssid;
+        if (ssid[0] == '\0') continue;
+        // Deduplicate SSID (keep strongest since already sorted)
+        bool dup = false;
+        for (uint16_t k = 0; k < i; k++) {
+            if (strcmp((const char *)recs[k].ssid, ssid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        if (emitted > 0) json[pos++] = ',';
+        pos += (size_t)snprintf(json + pos, 2048 - pos, "{\"ssid\":\"");
+        for (size_t c = 0; ssid[c] != '\0' && pos + 40 < 2048; c++) {
+            if (ssid[c] == '"' || ssid[c] == '\\') json[pos++] = '\\';
+            if ((unsigned char)ssid[c] >= 0x20) json[pos++] = ssid[c];
+        }
+        pos += (size_t)snprintf(json + pos, 2048 - pos, "\",\"rssi\":%d,\"auth\":%d}",
+                                (int)recs[i].rssi, recs[i].authmode == WIFI_AUTH_OPEN ? 0 : 1);
+        emitted++;
+    }
+    json[pos++] = ']';
+    json[pos] = '\0';
+
+    free(recs);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t res = httpd_resp_sendstr(req, json);
+    free(json);
+    return res;
+}
+
 static esp_err_t wifi_post_handler(httpd_req_t *req) {
     if (!check_pin_auth(req)) return ESP_OK;
     char ssid[33] = {0};
@@ -881,6 +997,7 @@ static void start_http_server(void) {
         {.uri = "/api/preset/set", .method = HTTP_POST, .handler = preset_set_post_handler},
         {.uri = "/api/config", .method = HTTP_POST, .handler = config_post_handler},
         {.uri = "/api/ui/pages", .method = HTTP_POST, .handler = ui_pages_post_handler},
+        {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_get_handler},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post_handler},
         {.uri = "/api/ota", .method = HTTP_POST, .handler = ota_post_handler},
     };
@@ -932,8 +1049,9 @@ void app_service_wifi_web_start(void) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_start());
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(40));
+        xTaskCreate(wifi_sta_watchdog_task, "wifi_wdog", 2560, NULL, 4, NULL);
     } else {
-        start_ap_fallback();
+        start_ap_fallback_now();
     }
 
     start_http_server();
