@@ -228,24 +228,16 @@ void app_pd_update(void) {
                        (unsigned)st.heating.supply_max_power,
                        (unsigned)st.power.shunt_res);
 
-    // 第 4 行：加热台温度 + 芯片温度
+    // 第 4 行：加热台温度 + 芯片温度 + 倾角（4 行完整落在外壳视窗内，不被底框遮挡）
     if (isfinite(st.temp.pt1000)) {
-        app_strbuf_appendf(&sb, "H:%.1f℃  C:%.1f℃\n", (double)st.temp.pt1000, (double)st.temp.chip);
+        app_strbuf_appendf(&sb, "H:%.1f℃ C:%.1f℃ A:%.0f",
+                           (double)st.temp.pt1000,
+                           (double)st.temp.chip,
+                           (double)st.lis2dh12.tilt_angle);
     } else {
-        app_strbuf_appendf(&sb, "H:---℃  C:%.1f℃\n", (double)st.temp.chip);
-    }
-
-    // 第 5 行：倾角 + I2C 在线设备
-    app_strbuf_appendf(&sb, "TILT:%.0f I2C:", (double)st.lis2dh12.tilt_angle);
-    if (pd_state.i2c_bus != NULL) {
-        i2c_master_bus_handle_t ibus = i2c_bus_get_internal_bus_handle(pd_state.i2c_bus);
-        if (ibus != NULL) {
-            for (uint8_t a = 0x08; a <= 0x77; a++) {
-                if (i2c_master_probe(ibus, a, 20) == ESP_OK) {
-                    app_strbuf_appendf(&sb, "%02X ", a);
-                }
-            }
-        }
+        app_strbuf_appendf(&sb, "H:---℃ C:%.1f℃ A:%.0f",
+                           (double)st.temp.chip,
+                           (double)st.lis2dh12.tilt_angle);
     }
 
     if (pd_state.info_text_mutex != NULL && xSemaphoreTake(pd_state.info_text_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
