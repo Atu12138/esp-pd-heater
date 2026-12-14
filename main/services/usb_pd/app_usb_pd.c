@@ -153,107 +153,53 @@ void app_pd_update(void) {
     app_state_t st = {0};
     app_state_snapshot(&st);
 
-    const esp_app_desc_t *desc = esp_app_get_description();
-    if (desc != NULL && desc->version[0] != '\0') {
-        app_strbuf_appendf(&sb, "FW: %s\n", desc->version);
-    }
+    // 第 1 行：Wi-Fi 状态 / IP（最优先显示）
     char wifi_str[64];
     app_wifi_get_status_str(wifi_str, sizeof(wifi_str));
-    app_strbuf_appendf(&sb, "WIFI: %s\n", wifi_str);
+    app_strbuf_appendf(&sb, "WIFI:%s\n", wifi_str);
 
-    // 临时加个 DEBUG 调试信息
-    app_strbuf_appendf(&sb, "CHIP TEMP: %.2f°C\nHEAT TEMP: %.2f°C\nTILT ANGLE: %.2f°\n",
-                       st.temp.chip,
-                       st.temp.pt1000,
-                       st.lis2dh12.tilt_angle);
+    // 探测 PD 芯片与报文
+    uint8_t det_v = 0;
+    uint16_t det_ma = 0;
+    const char *chip_short = "HUSB";
 
     if (pd_state.chip_type == PD_CHIP_HUSB238) {
         husb238_handle_t husb238 = (husb238_handle_t)pd_state.chip_handle;
+        pd_state.is_attached = (husb238 != NULL) ? husb238_is_attached(husb238) : false;
 
-        // PD 芯片类型
-        app_strbuf_append(&sb, "PD CHIP: HUSB238\n\n");
-
-        // 更新连接状态
-        pd_state.is_attached = husb238_is_attached(husb238);
-        app_strbuf_append(&sb, "-------- STATUS: --------\n");
         if (pd_state.is_attached) {
             pd_state.is_cc2 = husb238_get_cc_direction(husb238);
-            app_strbuf_append(&sb, pd_state.is_cc2 ? "CC2 Attached\n" : "CC1 Attached\n");
-        } else {
-            app_strbuf_append(&sb, "Detached\n");
-        }
-
-        if (pd_state.is_attached) {
-            // 添加 PD SRC 信息
-            app_strbuf_append(&sb, "-------- PD SRC: --------\n");
             HUSB238_VoltageSetting src_voltage = UNATTACHED;
             HUSB238_CurrentSetting src_current = CURRENT_0_5_A;
             husb238_get_pd_src_voltage(husb238, &src_voltage);
             husb238_get_pd_src_current(husb238, &src_current);
-            app_strbuf_append(&sb, get_voltage_setting_string(src_voltage));
-            app_strbuf_append(&sb, " - ");
-            app_strbuf_append(&sb, get_current_setting_string(src_current));
-            uint8_t det_v = husb238_volt_to_v(src_voltage);
-            uint16_t det_ma = husb238_curr_to_ma(src_current);
+            det_v = husb238_volt_to_v(src_voltage);
+            det_ma = husb238_curr_to_ma(src_current);
 
-            // 检测支持的电压
-            app_strbuf_append(&sb, "--------- PDO: ----------\n");
             HUSB238_PDSelection pd_selection_list[] = {PD_SRC_5V, PD_SRC_9V, PD_SRC_12V, PD_SRC_15V, PD_SRC_18V, PD_SRC_20V};
-
             pd_state.max_voltage = PD_VOLT_5V;
             uint8_t pdo_max_v = 0;
             uint16_t pdo_max_ma = 0;
             for (size_t i = 0; i < sizeof(pd_selection_list) / sizeof(pd_selection_list[0]); i++) {
-                bool is_voltage_detected = husb238_is_voltage_detected(husb238, pd_selection_list[i]);
-                app_strbuf_append(&sb, get_pd_selection_string(pd_selection_list[i]));
-                app_strbuf_append(&sb, is_voltage_detected ? " - Y - " : " - N");
-
-                if (is_voltage_detected) {
+                if (husb238_is_voltage_detected(husb238, pd_selection_list[i])) {
                     pd_state.max_voltage = i;
                     HUSB238_CurrentSetting currentDetected = CURRENT_0_5_A;
                     husb238_current_detected(husb238, pd_selection_list[i], &currentDetected);
-                    app_strbuf_append(&sb, get_current_setting_string(currentDetected));
                     pdo_max_v = voltage_map[i];
                     pdo_max_ma = husb238_curr_to_ma(currentDetected);
                 }
-                app_strbuf_append(&sb, "\n");
             }
-
             if (det_v < 5 && pdo_max_v >= 5) {
                 det_v = pdo_max_v;
                 det_ma = pdo_max_ma;
             }
             pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power, st.heating.last_pd_power_w);
-            if (det_v >= 5 && det_ma >= 500) {
-                app_strbuf_appendf(&sb, "AUTO PD: %uV %.2fA (%uW)\n",
-                                   (unsigned)det_v, (double)det_ma / 1000.0,
-                                   (unsigned)((uint32_t)det_v * det_ma / 1000U));
-            }
-
-            // 添加 5V 信息
-            app_strbuf_append(&sb, "------ 5V Contract: ------\n");
-            bool is_5v_voltage_detected = husb238_get_5v_contract_voltage(husb238);
-            app_strbuf_append(&sb, is_5v_voltage_detected ? "5V - " : "other voltage - ");
-            HUSB238_5VCurrentContract _5v_contract_current;
-            husb238_get_5v_contract_current(husb238, &_5v_contract_current);
-            app_strbuf_append(&sb, get_5v_contract_current_string(_5v_contract_current));
-            app_strbuf_append(&sb, "\n");
-
-            // 添加 PD 响应信息
-            app_strbuf_append(&sb, "-------- PD RES: --------\n");
-            HUSB238_ResponseCodes pd_response;
-            husb238_get_pd_response(husb238, &pd_response);
-            app_strbuf_append(&sb, get_pd_response_string(pd_response));
         } else {
             pd_apply_detected_contract(0, 0, st.heating.auto_pd_power, st.heating.last_pd_power_w);
         }
-
     } else {
+        chip_short = "CH32";
         ch32x035_pd_handle_t ch32x035 = (ch32x035_pd_handle_t)pd_state.chip_handle;
-        app_strbuf_append(&sb, "PD CHIP: CH32X035\n");
-
-        uint8_t det_v = 0;
-        uint16_t det_ma = 0;
         if (ch32x035 != NULL) {
             uint8_t reg_v = 0;
             if (ch32x035_pd_get_voltage(ch32x035, &reg_v) == ESP_OK && reg_v >= 5 && reg_v <= 48) {
@@ -267,24 +213,38 @@ void app_pd_update(void) {
             }
         }
         pd_apply_detected_contract(det_v, det_ma, st.heating.auto_pd_power, st.heating.last_pd_power_w);
-        if (det_v >= 5 && det_ma >= 500) {
-            app_strbuf_appendf(&sb, "PD SRC: %uV - %.2fA (%uW)\n",
-                               (unsigned)det_v,
-                               (double)det_ma / 1000.0,
-                               (unsigned)((uint32_t)det_v * det_ma / 1000U));
-        }
     }
 
+    // 第 2 行：PD 芯片与协商报文
+    if (det_v >= 5 && det_ma >= 500) {
+        unsigned pd_w = (unsigned)((uint32_t)det_v * det_ma / 1000U);
+        app_strbuf_appendf(&sb, "PD:%s %uV %.1fA %uW\n", chip_short, (unsigned)det_v, (double)det_ma / 1000.0, pd_w);
+    } else {
+        app_strbuf_appendf(&sb, "PD:%s %.1fV\n", chip_short, (double)st.power.voltage);
+    }
+
+    // 第 3 行：最大功率限制 + 采样电阻 + 版本号
+    app_strbuf_appendf(&sb, "LIM:%uW R:%umR v2.0\n",
+                       (unsigned)st.heating.supply_max_power,
+                       (unsigned)st.power.shunt_res);
+
+    // 第 4 行：加热台温度 + 芯片温度
+    if (isfinite(st.temp.pt1000)) {
+        app_strbuf_appendf(&sb, "H:%.1f℃  C:%.1f℃\n", (double)st.temp.pt1000, (double)st.temp.chip);
+    } else {
+        app_strbuf_appendf(&sb, "H:---℃  C:%.1f℃\n", (double)st.temp.chip);
+    }
+
+    // 第 5 行：倾角 + I2C 在线设备
+    app_strbuf_appendf(&sb, "TILT:%.0f I2C:", (double)st.lis2dh12.tilt_angle);
     if (pd_state.i2c_bus != NULL) {
         i2c_master_bus_handle_t ibus = i2c_bus_get_internal_bus_handle(pd_state.i2c_bus);
         if (ibus != NULL) {
-            app_strbuf_append(&sb, "\nI2C:");
             for (uint8_t a = 0x08; a <= 0x77; a++) {
                 if (i2c_master_probe(ibus, a, 20) == ESP_OK) {
-                    app_strbuf_appendf(&sb, " 0x%02X", a);
+                    app_strbuf_appendf(&sb, "%02X ", a);
                 }
             }
-            app_strbuf_append(&sb, "\n");
         }
     }
 

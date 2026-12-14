@@ -1074,6 +1074,39 @@ void app_ui_preset_render(float real_temp, uint16_t target_temp, float power_w, 
     preset_update_button_visuals(target_temp, heating_on, presets);
 }
 
+static void info_page_event_cb(lv_event_t *e) {
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_SHORT_CLICKED) {
+        if (s_ui_group == NULL || ui_ContainerPage5 == NULL) return;
+        bool editing = lv_group_get_editing(s_ui_group);
+        if (!editing) {
+            // 仅当内容超出屏幕高度需要滚动时，短按进入滚轮上下滚动模式
+            if (lv_obj_get_scroll_bottom(ui_ContainerPage5) > 0 || lv_obj_get_scroll_top(ui_ContainerPage5) > 0) {
+                lv_group_set_editing(s_ui_group, true);
+                lv_obj_clear_flag(ui_Screen1, LV_OBJ_FLAG_SCROLLABLE);
+            }
+        } else {
+            lv_group_set_editing(s_ui_group, false);
+            lv_obj_add_flag(ui_Screen1, LV_OBJ_FLAG_SCROLLABLE);
+        }
+        return;
+    }
+    if (code == LV_EVENT_KEY) {
+        if (s_ui_group == NULL || !lv_group_get_editing(s_ui_group) || ui_ContainerPage5 == NULL) return;
+        const uint32_t key = lv_event_get_key(e);
+        if (key == LV_KEY_RIGHT) {
+            lv_obj_scroll_by(ui_ContainerPage5, 0, -16, LV_ANIM_ON);
+        } else if (key == LV_KEY_LEFT) {
+            lv_obj_scroll_by(ui_ContainerPage5, 0, 16, LV_ANIM_ON);
+        }
+        return;
+    }
+    if (code == LV_EVENT_DEFOCUSED) {
+        if (s_ui_group) lv_group_set_editing(s_ui_group, false);
+        lv_obj_add_flag(ui_Screen1, LV_OBJ_FLAG_SCROLLABLE);
+    }
+}
+
 void app_lvgl_display(void) {
     bsp_display_lock(0);
 
@@ -1194,7 +1227,23 @@ void app_lvgl_display(void) {
     lv_group_add_obj(g, ui_SliderSetTiltThreshold);
     lv_obj_add_event_cb(ui_SliderSetTiltThreshold, slider_set_tilt_threshold_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_remove_style(ui_SliderSetTiltThreshold, NULL, LV_STATE_EDITED);
-    // Page 5
+    // Page 5 (Info 页：禁用自动循环滚动，紧凑排版一页全显；内容超出时短按进入滚轮上下滚动)
+    lv_label_set_long_mode(ui_LabelPDInfo, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(ui_LabelPDInfo, LV_SIZE_CONTENT);
+    lv_obj_set_width(ui_LabelPDInfo, lv_pct(100));
+    lv_obj_set_style_text_font(ui_LabelPDInfo, &ui_font_NovaMono13, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_align(ui_LabelPDInfo, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(ui_LabelPDInfo, lv_color_hex(0xCCCCCC), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_line_space(ui_LabelPDInfo, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_left(ui_ContainerPage5, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_right(ui_ContainerPage5, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_top(ui_ContainerPage5, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_bottom(ui_ContainerPage5, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_scrollbar_mode(ui_ContainerPage5, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(ui_ContainerPage5, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(ui_ContainerPage5, info_page_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(ui_ContainerPage5, info_page_event_cb, LV_EVENT_KEY, NULL);
+    lv_obj_add_event_cb(ui_ContainerPage5, info_page_event_cb, LV_EVENT_DEFOCUSED, NULL);
     lv_group_add_obj(g, ui_ContainerPage5);
 
     bsp_display_unlock();
